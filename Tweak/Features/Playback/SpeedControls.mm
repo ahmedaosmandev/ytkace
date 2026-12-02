@@ -3,6 +3,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../../UI/Assets.h"
 #import "../../UI/OverlayButtonHost.h"
+#import "../Downloads/DownloadLog.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <math.h>
@@ -12,6 +13,145 @@
 #import <string.h>
 
 static NSMutableDictionary<NSString *, NSNumber *> *YTKACEMaximumRateOriginals;
+
+static NSString * const YTKACELastRateKey = @"YTKACE.Preference.Player.SavedRate";
+static NSString * const YTKACEStartRateKey = @"YTKACE.Preference.Player.StartRate";
+static NSString * const YTKACELegacyRateKey = @"YTKACE.Preference.Player.DefaultRate";
+static NSString * const YTKACELegacyModeKey =
+    @"YTKACE.Preference.Player.DefaultRateMode";
+
+static NSString * const YTKACECustomRateKey = @"YTKACE.Preference.Player.CustomRate";
+static NSString * const YTKACEShortsRateKey = @"YTKACE.Preference.Shorts.PlaybackRate";
+
+static const double YTKACERateFollowApp = 0.0;
+static const double YTKACERateReuseLast = -1.0;
+static const double YTKACERateUseCustom = -2.0;
+static const double YTKACERateFloor = 0.25;
+static const double YTKACERateCeiling = 5.0;
+
+static BOOL YTKACERateIsUsable(double rate) {
+    return isfinite(rate) && rate >= YTKACERateFloor && rate <= YTKACERateCeiling;
+}
+
+static double YTKACELastPlayedRate(void) {
+    double rate = [NSUserDefaults.standardUserDefaults doubleForKey:YTKACELastRateKey];
+    return YTKACERateIsUsable(rate) ? rate : 0.0;
+}
+
+static NSString * const YTKACERateMigratedKey =
+    @"YTKACE.Preference.Player.StartRateMigrated";
+
+static double YTKACEConfiguredStartRate(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:YTKACERateMigratedKey]) {
+        return [defaults doubleForKey:YTKACEStartRateKey];
+    }
+    [defaults setBool:YES forKey:YTKACERateMigratedKey];
+    double migrated = YTKACERateFollowApp;
+    switch ([defaults integerForKey:YTKACELegacyModeKey]) {
+        case 1:
+            migrated = YTKACERateReuseLast;
+            break;
+        case 2: {
+            double legacy = [defaults doubleForKey:YTKACELegacyRateKey];
+            if (YTKACERateIsUsable(legacy)) {
+                [defaults setDouble:legacy forKey:YTKACECustomRateKey];
+                migrated = YTKACERateUseCustom;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    [defaults setDouble:migrated forKey:YTKACEStartRateKey];
+    return migrated;
+}
+
+static double YTKACEShortsRate(void) {
+    const double rate =
+        [NSUserDefaults.standardUserDefaults doubleForKey:YTKACEShortsRateKey];
+    return YTKACERateIsUsable(rate) ? rate : 0.0;
+}
+
+static BOOL YTKACESourceUsesShortsRate(id source) {
+    return YTKACEShortsRate() > 0.0 && source != nil && YTKACEPlayerIsShorts(source);
+}
+
+double YTKACEStartPlaybackRate(void) {
+    const double configured = YTKACEConfiguredStartRate();
+    if (configured == YTKACERateReuseLast) {
+        const double last = YTKACELastPlayedRate();
+        return last > 0.0 ? last : 1.0;
+    }
+    if (configured == YTKACERateUseCustom) {
+        const double custom =
+            [NSUserDefaults.standardUserDefaults doubleForKey:YTKACECustomRateKey];
+        return YTKACERateIsUsable(custom) ? custom : 1.0;
+    }
+    return YTKACERateIsUsable(configured) ? configured : 1.0;
+}
+
+static BOOL YTKACESpeedMenuStyle(void) {
+    return [YTKACEPreferenceObject(@"YTKACE.Preference.Player.SpeedButtonStyle") integerValue] == 1;
+}
+
+static BOOL YTKACERateCeilingRaised(void) {
+    return YES;
+}
+
+static BOOL YTKACEDeliverRate(id target, NSString *name, double rate) {
+    SEL selector = NSSelectorFromString(name);
+    if (![target respondsToSelector:selector]) return NO;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (signature == nil || signature.numberOfArguments != 3) return NO;
+
+    NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+    call.target = target;
+    call.selector = selector;
+
+    const long long scaled = llround(rate * 100.0);
+    switch ([signature getArgumentTypeAtIndex:2][0]) {
+        case 'd': {
+            double value = rate;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case 'f': {
+            float value = (float)rate;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case '@': {
+            id value = @(rate);
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case 'c': case 'C': {
+            char value = (char)scaled;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case 's': case 'S': {
+            short value = (short)scaled;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case 'i': case 'I': {
+            int value = (int)scaled;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        case 'l': case 'L': case 'q': case 'Q': {
+            long long value = scaled;
+            [call setArgument:&value atIndex:2];
+            break;
+        }
+        default:
+            return NO;
+    }
+    [call invoke];
+    return YES;
+}
 
 static NSString *YTKACESpeedText(double rate) {
     if (fabs(rate - round(rate)) < 0.001) {
@@ -23,7 +163,7 @@ static NSString *YTKACESpeedText(double rate) {
     return [NSString stringWithFormat:@"%.2fx", rate];
 }
 
-static UIImage *YTKACESpeedButtonImage(BOOL plus) {
+UIImage *YTKACESpeedButtonImage(BOOL plus) {
     CGSize size = CGSizeMake(22.0, 22.0);
     UIGraphicsBeginImageContextWithOptions(size, NO, 0.0);
     CGContextRef context = UIGraphicsGetCurrentContext();
@@ -42,14 +182,30 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+// System buttons crossfade title changes, which made fast +/- taps feel laggy.
+static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
+    if (button == nil || [title isEqualToString:[button titleForState:UIControlStateNormal]]) return;
+    [UIView performWithoutAnimation:^{
+        [button setTitle:title forState:UIControlStateNormal];
+        [button layoutIfNeeded];
+    }];
+    YTKACEOverlayButtonResized(button);
+}
+
 @interface YTKACESpeedCoordinator : NSObject
 + (instancetype)sharedCoordinator;
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UIButton *valueButton;
+@property(nonatomic, weak) id rateSource;
+@property(nonatomic, copy) NSString *primedVideo;
 @property(nonatomic, assign) double observedRate;
+@property(nonatomic, readonly) double currentRate;
 - (void)decrease;
 - (void)increase;
 - (void)reset;
+- (void)valueTapped:(UIButton *)sender;
+- (void)valueHeld:(UILongPressGestureRecognizer *)recognizer;
+- (BOOL)openSpeedMenuFrom:(UIButton *)sender;
 @end
 
 @implementation YTKACESpeedCoordinator
@@ -71,6 +227,11 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
             addObserver:self
                selector:@selector(playbackTimeChanged:)
                    name:@"YTKACEPlaybackTimeDidChange"
+                 object:nil];
+        [NSNotificationCenter.defaultCenter
+            addObserver:self
+               selector:@selector(preferencesChanged:)
+                   name:YTKACEPreferencesDidChangeNotification
                  object:nil];
     }
     return self;
@@ -122,7 +283,56 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
     return 0.0;
 }
 
+- (NSString *)identifierForSource:(id)source {
+    NSString *resolved = nil;
+    for (NSString *probe in @[@"currentVideoID", @"videoID", @"videoId"]) {
+        SEL selector = NSSelectorFromString(probe);
+        if (![source respondsToSelector:selector]) continue;
+        id candidate = ((id (*)(id, SEL))objc_msgSend)(source, selector);
+        if (![candidate isKindOfClass:NSString.class]) continue;
+        if ([candidate length] == 0) continue;
+        resolved = candidate;
+        break;
+    }
+    return resolved.length != 0 ? resolved : YTKACELastVideoID();
+}
+
+- (BOOL)primeStartRateForSource:(id)source {
+    NSString *identifier = [self identifierForSource:source];
+    if (identifier.length == 0) return NO;
+    if ([self.primedVideo isEqualToString:identifier]) return NO;
+    self.primedVideo = identifier;
+
+    const double target = YTKACESourceUsesShortsRate(source)
+        ? YTKACEShortsRate() : YTKACEStartPlaybackRate();
+    if (!YTKACERateIsUsable(target)) return NO;
+    const double playing = [self rateFromObject:source depth:0];
+    if (fabs(playing - target) < 0.01) return NO;
+
+    [self setRate:target];
+    return YES;
+}
+
+- (void)preferencesChanged:(NSNotification *)notification {
+    NSString *key = notification.userInfo[@"key"];
+    if (![key isEqualToString:YTKACEStartRateKey] &&
+        ![key isEqualToString:YTKACELegacyRateKey] &&
+        ![key isEqualToString:YTKACELegacyModeKey] &&
+        ![key isEqualToString:YTKACEShortsRateKey]) {
+        return;
+    }
+    self.primedVideo = nil;
+    id source = self.rateSource;
+    if ([self rateFromObject:source depth:0] >= 0.25) {
+        [self primeStartRateForSource:source];
+    }
+}
+
 - (void)playbackTimeChanged:(NSNotification *)notification {
+    self.rateSource = notification.object;
+    if ([self primeStartRateForSource:notification.object]) {
+        return;
+    }
     double rate = [self rateFromObject:notification.object depth:0];
     if (rate < 0.25) {
         AVPlayer *player = self.activePlayer;
@@ -134,10 +344,11 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
         return;
     }
     self.observedRate = rate;
-    [NSUserDefaults.standardUserDefaults setFloat:(float)rate
-                                           forKey:@"YTKACE.Preference.Player.SavedRate"];
-    [self.valueButton setTitle:YTKACESpeedText(rate)
-                      forState:UIControlStateNormal];
+    if (!YTKACESourceUsesShortsRate(notification.object)) {
+        [NSUserDefaults.standardUserDefaults setFloat:(float)rate
+                                               forKey:YTKACELastRateKey];
+    }
+    YTKACESetSpeedTitle(self.valueButton, YTKACESpeedText(rate));
 }
 
 - (id)eventsDelegate {
@@ -153,11 +364,8 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
         self.observedRate <= 5.0) {
         return self.observedRate;
     }
-    float saved =
-        [NSUserDefaults.standardUserDefaults floatForKey:@"YTKACE.Preference.Player.SavedRate"];
-    return isfinite(saved) && saved >= 0.25f && saved <= 5.0f
-        ? saved
-        : 1.0;
+    double saved = YTKACELastPlayedRate();
+    return saved >= 0.25 ? saved : 1.0;
 }
 
 - (AVPlayer *)activePlayerInLayer:(CALayer *)layer {
@@ -184,36 +392,92 @@ static UIImage *YTKACESpeedButtonImage(BOOL plus) {
     return [self activePlayerInLayer:root.layer];
 }
 
-- (void)setRate:(double)rate {
-    rate = MIN(5.0, MAX(0.25, round(rate * 4.0) / 4.0));
-    id delegate = self.eventsDelegate;
-    for (NSString *name in @[@"setPlaybackRate:", @"setRate:"]) {
+- (BOOL)applyRate:(double)rate toObject:(id)object depth:(NSUInteger)depth {
+    if (object == nil || depth > 2) {
+        return NO;
+    }
+    if (YTKACEDeliverRate(object, @"setPlaybackRate:", rate)) {
+        return YES;
+    }
+    if (depth == 0 && YTKACEDeliverRate(object, @"setRate:", rate)) {
+        return YES;
+    }
+    for (NSString *name in @[@"eventsDelegate", @"playbackController",
+                              @"playerController"]) {
         SEL selector = NSSelectorFromString(name);
-        if ([delegate respondsToSelector:selector]) {
-            ((void (*)(id, SEL, double))objc_msgSend)(delegate, selector, rate);
-            break;
+        if (![object respondsToSelector:selector]) {
+            continue;
+        }
+        id child = ((id (*)(id, SEL))objc_msgSend)(object, selector);
+        if (child == object) {
+            continue;
+        }
+        if ([self applyRate:rate toObject:child depth:depth + 1]) {
+            return YES;
         }
     }
-    [NSUserDefaults.standardUserDefaults setFloat:(float)rate
-                                           forKey:@"YTKACE.Preference.Player.SavedRate"];
+    return NO;
+}
+
+- (void)setRate:(double)rate {
+    rate = MIN(5.0, MAX(0.25, rate));
+    if (![self applyRate:rate toObject:self.eventsDelegate depth:0]) {
+        [self applyRate:rate toObject:self.rateSource depth:0];
+    }
+    if (!YTKACESourceUsesShortsRate(self.rateSource)) {
+        [NSUserDefaults.standardUserDefaults setFloat:(float)rate
+                                               forKey:YTKACELastRateKey];
+    }
     self.observedRate = rate;
-    [self.valueButton setTitle:YTKACESpeedText(rate)
-                      forState:UIControlStateNormal];
+    YTKACESetSpeedTitle(self.valueButton, YTKACESpeedText(rate));
 }
 
 - (void)decrease {
-    [self setRate:self.currentRate - 0.25];
+    [self setRate:(ceil(self.currentRate * 4.0 - 0.001) - 1.0) / 4.0];
 }
 
 - (void)increase {
-    [self setRate:self.currentRate + 0.25];
+    [self setRate:(floor(self.currentRate * 4.0 + 0.001) + 1.0) / 4.0];
 }
 
 - (void)reset {
     [self setRate:1.0];
 }
 
+- (void)valueTapped:(UIButton *)sender {
+    if (!YTKACESpeedMenuStyle() || ![self openSpeedMenuFrom:sender]) {
+        [self reset];
+    }
+}
+
+// Holding the number opens YouTube's speed menu in either style.
+- (void)valueHeld:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) return;
+    UIButton *button = [recognizer.view isKindOfClass:UIButton.class] ? (UIButton *)recognizer.view : nil;
+    button.highlighted = NO;
+    [button cancelTrackingWithEvent:nil];
+    [[UIImpactFeedbackGenerator.alloc initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self openSpeedMenuFrom:button];
+}
+
+- (BOOL)openSpeedMenuFrom:(UIButton *)sender {
+    SEL open = NSSelectorFromString(@"didPressVarispeed:");
+    // start from the tapped button: the last laid out overlay can be another player's
+    for (UIResponder *responder = sender.window != nil ? (UIResponder *)sender : self.overlay; responder != nil;
+         responder = responder.nextResponder) {
+        if ([responder respondsToSelector:open]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(responder, open, sender);
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @end
+
+double YTKACECurrentPlaybackRate(void) {
+    return [YTKACESpeedCoordinator sharedCoordinator].currentRate;
+}
 
 static IMP YTKACEMaximumOriginal(id receiver, SEL selector) {
     NSString *key = [NSString stringWithFormat:@"%@|%@",
@@ -222,7 +486,7 @@ static IMP YTKACEMaximumOriginal(id receiver, SEL selector) {
 }
 
 static double YTKACEMaximumPlaybackRateDouble(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACESpeedKey)) {
+    if (YTKACERateCeilingRaised()) {
         return 5.0;
     }
     IMP original = YTKACEMaximumOriginal(receiver, selector);
@@ -232,7 +496,7 @@ static double YTKACEMaximumPlaybackRateDouble(id receiver, SEL selector) {
 }
 
 static float YTKACEMaximumPlaybackRateFloat(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACESpeedKey)) {
+    if (YTKACERateCeilingRaised()) {
         return 5.0f;
     }
     IMP original = YTKACEMaximumOriginal(receiver, selector);
@@ -242,7 +506,7 @@ static float YTKACEMaximumPlaybackRateFloat(id receiver, SEL selector) {
 }
 
 static NSInteger YTKACEMaximumPlaybackRateInteger(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACESpeedKey)) {
+    if (YTKACERateCeilingRaised()) {
         return 500;
     }
     IMP original = YTKACEMaximumOriginal(receiver, selector);
@@ -252,7 +516,7 @@ static NSInteger YTKACEMaximumPlaybackRateInteger(id receiver, SEL selector) {
 }
 
 static NSUInteger YTKACEMaximumPlaybackRateUnsigned(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(YTKACESpeedKey)) {
+    if (YTKACERateCeilingRaised()) {
         return 500;
     }
     IMP original = YTKACEMaximumOriginal(receiver, selector);
@@ -300,34 +564,333 @@ static void YTKACEInstallMaximumRateHook(NSString *className,
 
 static void YTKACEInstallMaximumRateHooks(void) {
     YTKACEMaximumRateOriginals = [NSMutableDictionary dictionary];
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) {
-        return;
-    }
-    Class *classes = (__unsafe_unretained Class *)calloc((size_t)count,
-                                                          sizeof(Class));
-    count = objc_getClassList(classes, count);
-    for (int index = 0; index < count; index++) {
-        NSString *name = NSStringFromClass(classes[index]);
+    for (NSString *name in YTKACEAppClassNames()) {
         BOOL candidate = [name containsString:@"GranularVariableSpeedConfig"] ||
             [name containsString:@"PlayerHotConfig"];
         if (!candidate) {
             continue;
         }
+        Class cls = NSClassFromString(name);
+        if (cls == Nil) {
+            continue;
+        }
         for (NSString *selector in @[@"maximumPlaybackRate", @"maxPlaybackRate"]) {
-            if (class_getInstanceMethod(classes[index],
+            if (class_getInstanceMethod(cls,
                                         NSSelectorFromString(selector)) != NULL) {
                 YTKACEInstallMaximumRateHook(name, selector);
             }
         }
     }
-    free(classes);
+
+}
+
+static NSString *const YTKACEHoldSpeedKey =
+    @"YTKACE.Preference.Player.HoldSpeedEnabled";
+static NSString *const YTKACEHoldSpeedRateKey =
+    @"YTKACE.Preference.Player.HoldSpeedRate";
+
+
+static IMP OriginalSpeedmasterActivated;
+static IMP OriginalSpeedmasterLongPress;
+
+static double YTKACEHoldPreviousRate;
+static BOOL YTKACEHoldOverrideActive;
+static BOOL YTKACEHoldPillActive;
+
+// Holding for speed: other player gestures (swipe to seek) stay off.
+BOOL YTKACEHoldSpeedActive(void) {
+    return YTKACEHoldPillActive;
+}
+// Swiping up or down while holding changes the hold speed by 0.25x steps.
+static double YTKACEHoldCurrentRate;
+static CGFloat YTKACEHoldStartY;
+static __weak id YTKACEHoldPillNode;
+static NSDictionary *YTKACEHoldPillAttributes;
+static NSString *YTKACEHoldPillOriginalText;
+static IMP OriginalTextNodeSetAttributedText;
+static const CGFloat YTKACEHoldStepDistance = 30.0;
+
+static void YTKACERestoreHoldRate(void);
+static NSString *YTKACEWithPillMarks(NSString *original, NSString *speed);
+
+static void YTKACEApplyHoldRate(NSString *source) {
+    const BOOL on = YTKACEFeatureEnabled(YTKACEHoldSpeedKey);
+    const double stored =
+        [YTKACEPreferenceObject(YTKACEHoldSpeedRateKey) doubleValue];
+    (void)source;
+    if (!on || stored < 0.25 || stored > 5.0) return;
+    if (!YTKACEHoldOverrideActive) {
+        const double base = [YTKACESpeedCoordinator sharedCoordinator].currentRate;
+        YTKACEHoldPreviousRate =
+            (base >= 0.25 && base <= 5.0) ? base : 1.0;
+        YTKACEHoldOverrideActive = YES;
+    }
+    YTKACEHoldCurrentRate = stored;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[YTKACESpeedCoordinator sharedCoordinator] setRate:stored];
+    });
+}
+
+static void YTKACEHoldSwipeChanged(UILongPressGestureRecognizer *recognizer) {
+    if (!YTKACEHoldOverrideActive || YTKACEHoldCurrentRate <= 0.0 ||
+        !YTKACEFeatureEnabled(@"YTKACE.Preference.Player.HoldSpeedSwipe")) return;
+    const double stored = [YTKACEPreferenceObject(YTKACEHoldSpeedRateKey) doubleValue];
+    const CGFloat rise = YTKACEHoldStartY - [recognizer locationInView:recognizer.view].y;
+    const double steps = rise >= 0 ? floor(rise / YTKACEHoldStepDistance) : ceil(rise / YTKACEHoldStepDistance);
+    const double rate = MIN(5.0, MAX(0.25, stored + steps * 0.25));
+    if (fabs(rate - YTKACEHoldCurrentRate) < 0.001) return;
+    YTKACEHoldCurrentRate = rate;
+    [[UISelectionFeedbackGenerator new] selectionChanged];
+    [[YTKACESpeedCoordinator sharedCoordinator] setRate:rate];
+    id node = YTKACEHoldPillNode;
+    // The pill resizes right away but its text draws in the background, so
+    // one frame shows the new size with the old text. Draw them together.
+    SEL async = NSSelectorFromString(@"setDisplaysAsynchronously:");
+    SEL parent = NSSelectorFromString(@"supernode");
+    id current = node;
+    for (int level = 0; current != nil && level < 3; level++) {
+        if ([current respondsToSelector:async]) ((void (*)(id, SEL, BOOL))objc_msgSend)(current, async, NO);
+        current = [current respondsToSelector:parent] ? ((id (*)(id, SEL))objc_msgSend)(current, parent) : nil;
+    }
+    if (node != nil && OriginalTextNodeSetAttributedText != NULL) {
+        NSAttributedString *text = [[NSAttributedString alloc]
+            initWithString:YTKACEWithPillMarks(YTKACEHoldPillOriginalText ?: @"", YTKACESpeedText(rate))
+                attributes:YTKACEHoldPillAttributes ?: @{}];
+        ((void (*)(id, SEL, id))OriginalTextNodeSetAttributedText)(
+            node, NSSelectorFromString(@"setAttributedText:"), text);
+    }
+}
+
+static void YTKACERestoreHoldRate(void) {
+    if (!YTKACEHoldOverrideActive) return;
+    YTKACEHoldOverrideActive = NO;
+    YTKACEHoldCurrentRate = 0.0;
+    YTKACEHoldPillNode = nil;
+    YTKACEHoldPillOriginalText = nil;
+    const double previous = YTKACEHoldPreviousRate;
+    YTKACEHoldPreviousRate = 0.0;
+    if (previous < 0.25 || previous > 5.0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[YTKACESpeedCoordinator sharedCoordinator] setRate:previous];
+    });
+}
+
+static void YTKACESpeedmasterActivated(id receiver, SEL selector, BOOL active) {
+    if (active) YTKACEHoldPillActive = YES;
+    if (OriginalSpeedmasterActivated != NULL) {
+        ((void (*)(id, SEL, BOOL))OriginalSpeedmasterActivated)(receiver,
+                                                                selector, active);
+    }
+    if (!active) {
+        YTKACEHoldPillActive = NO;
+        YTKACERestoreHoldRate();
+        return;
+    }
+    YTKACEApplyHoldRate(@"activated");
+}
+
+static void YTKACESpeedmasterLongPress(id receiver, SEL selector,
+                                       UILongPressGestureRecognizer *recognizer) {
+    if (recognizer.state == UIGestureRecognizerStateBegan) YTKACEHoldPillActive = YES;
+    if (OriginalSpeedmasterLongPress != NULL) {
+        ((void (*)(id, SEL, id))OriginalSpeedmasterLongPress)(receiver, selector,
+                                                              recognizer);
+    }
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
+        YTKACEHoldStartY = [recognizer locationInView:recognizer.view].y;
+        YTKACEApplyHoldRate(@"longpress");
+        return;
+    }
+    if (recognizer.state == UIGestureRecognizerStateChanged) {
+        YTKACEHoldSwipeChanged(recognizer);
+        return;
+    }
+    if (recognizer.state == UIGestureRecognizerStateEnded ||
+        recognizer.state == UIGestureRecognizerStateCancelled ||
+        recognizer.state == UIGestureRecognizerStateFailed) {
+        YTKACEHoldPillActive = NO;
+        YTKACERestoreHoldRate();
+    }
+}
+
+// Right-to-left languages wrap the pill's "2x" in invisible direction marks.
+static NSCharacterSet *YTKACEBidiMarks(void) {
+    static NSCharacterSet *marks;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        marks = [NSCharacterSet characterSetWithCharactersInString:
+            @"\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\u061C"];
+    });
+    return marks;
+}
+
+// The same marks around a new speed text, so the pill keeps its direction.
+static NSString *YTKACEWithPillMarks(NSString *original, NSString *speed) {
+    NSCharacterSet *marks = YTKACEBidiMarks();
+    NSUInteger start = 0, end = original.length;
+    while (start < end && [marks characterIsMember:[original characterAtIndex:start]]) start++;
+    while (end > start && [marks characterIsMember:[original characterAtIndex:end - 1]]) end--;
+    return [NSString stringWithFormat:@"%@%@%@", [original substringToIndex:start], speed,
+                                      [original substringFromIndex:end]];
+}
+
+static BOOL YTKACELooksLikeSpeedPill(NSString *text) {
+    text = [text stringByTrimmingCharactersInSet:YTKACEBidiMarks()];
+    if (text.length < 2 || ![text hasSuffix:@"x"]) return NO;
+    NSString *number = [text substringToIndex:text.length - 1];
+    NSCharacterSet *allowed =
+        [NSCharacterSet characterSetWithCharactersInString:@"0123456789.,"];
+    return [number stringByTrimmingCharactersInSet:allowed].length == 0;
+}
+
+static void YTKACETextNodeSetAttributedText(id receiver, SEL selector,
+                                            NSAttributedString *value) {
+    value = YTKACEQueuePremiumText(value) ?: value;
+    NSAttributedString *replacement = YTKACEDislikeMetaText(receiver,
+        YTKACESubtitleWithoutProductCount(receiver, value));
+    NSString *text = [value isKindOfClass:NSAttributedString.class]
+        ? value.string : nil;
+    if (text.length != 0 && YTKACEHoldPillActive &&
+        YTKACEFeatureEnabled(YTKACEHoldSpeedKey) && YTKACELooksLikeSpeedPill(text)) {
+        const double stored = YTKACEHoldCurrentRate > 0.0 ? YTKACEHoldCurrentRate :
+            [YTKACEPreferenceObject(YTKACEHoldSpeedRateKey) doubleValue];
+        NSString *wanted = YTKACEWithPillMarks(text, YTKACESpeedText(stored));
+        YTKACEHoldPillOriginalText = [text copy];
+        NSDictionary *attributes = value.length != 0
+            ? [value attributesAtIndex:0 effectiveRange:NULL] : @{};
+        YTKACEHoldPillNode = receiver;
+        YTKACEHoldPillAttributes = attributes;
+        if (stored >= 0.25 && stored <= 5.0 && ![text isEqualToString:wanted]) {
+            replacement = [[NSAttributedString alloc] initWithString:wanted
+                                                          attributes:attributes];
+        }
+    }
+    if (OriginalTextNodeSetAttributedText != NULL) {
+        ((void (*)(id, SEL, id))OriginalTextNodeSetAttributedText)(
+            receiver, selector, replacement);
+    }
+}
+
+// YouTube turns hold for speed off while the video is already at 2x. With a
+// custom hold speed that rule doesn't apply, so keep only its other checks.
+static IMP OriginalSpeedmasterEligible;
+
+static BOOL YTKACESpeedmasterEligible(id receiver, SEL selector) {
+    const BOOL eligible = ((BOOL (*)(id, SEL))OriginalSpeedmasterEligible)(receiver, selector);
+    if (eligible || !YTKACEFeatureEnabled(YTKACEHoldSpeedKey)) return eligible;
+    SEL videoDataSelector = NSSelectorFromString(@"videoData");
+    SEL videoTypeSelector = NSSelectorFromString(@"videoType");
+    SEL stateSelector = NSSelectorFromString(@"playerState");
+    Ivar videoIvar = class_getInstanceVariable(object_getClass(receiver), "_currentSingleVideoObservable");
+    id video = videoIvar != NULL ? object_getIvar(receiver, videoIvar) : nil;
+    if (![receiver respondsToSelector:stateSelector] || ![video respondsToSelector:videoDataSelector]) return NO;
+    id videoData = ((id (*)(id, SEL))objc_msgSend)(video, videoDataSelector);
+    if (![videoData respondsToSelector:videoTypeSelector]) return NO;
+    const long long videoType = ((long long (*)(id, SEL))objc_msgSend)(videoData, videoTypeSelector);
+    const long long state = ((long long (*)(id, SEL))objc_msgSend)(receiver, stateSelector);
+    YTKACEDebugLog(@"speed", @"hold eligible at 2x type=%lld state=%lld", videoType, state);
+    return videoType == 0 && state == 3;
+}
+
+static void YTKACEInstallHoldSpeedHooks(void) {
+    YTKACEInstallInstanceHook(
+        @"YTMainAppVideoPlayerOverlayViewController", @"currentVideoIsEligibleToActivateSpeedmaster",
+        (IMP)YTKACESpeedmasterEligible, &OriginalSpeedmasterEligible);
+    const BOOL node = YTKACEInstallInstanceHook(
+        @"ELMTextNode", @"setAttributedText:",
+        (IMP)YTKACETextNodeSetAttributedText, &OriginalTextNodeSetAttributedText);
+    const BOOL press = YTKACEInstallInstanceHook(
+        @"YTSpeedmasterController", @"speedmasterDidLongPressWithRecognizer:",
+        (IMP)YTKACESpeedmasterLongPress, &OriginalSpeedmasterLongPress);
+    const BOOL activated = YTKACEInstallInstanceHook(
+        @"YTSpeedmasterController", @"setIsSpeedmasterActivated:",
+        (IMP)YTKACESpeedmasterActivated, &OriginalSpeedmasterActivated);
+    (void)node;
+    (void)activated;
+    (void)press;
+}
+
+static IMP OriginalVarispeedInit;
+
+static id YTKACEVarispeedInit(id receiver, SEL selector) {
+    id controller = ((id (*)(id, SEL))OriginalVarispeedInit)(receiver, selector);
+    if (controller == nil || !YTKACERateCeilingRaised()) return controller;
+    Class optionClass = NSClassFromString(@"YTVarispeedSwitchControllerOption");
+    SEL initializer = NSSelectorFromString(@"initWithTitle:rate:");
+    if (optionClass == Nil || ![optionClass instancesRespondToSelector:initializer]) return controller;
+    NSMutableDictionary<NSNumber *, NSString *> *titles = [NSMutableDictionary dictionary];
+    id existing = [controller valueForKey:@"_options"];
+    for (id option in [existing isKindOfClass:NSArray.class] ? existing : @[]) {
+        if (![option respondsToSelector:@selector(rate)]) continue;
+        const float rate = ((float (*)(id, SEL))objc_msgSend)(option, @selector(rate));
+        id title = [option respondsToSelector:@selector(title)] ? [option valueForKey:@"title"] : nil;
+        if ([title isKindOfClass:NSString.class]) titles[@(llroundf(rate * 100.0f))] = title;
+    }
+    static const float rates[] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f,
+                                  2.5f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f};
+    NSMutableArray *options = [NSMutableArray array];
+    for (size_t index = 0; index < sizeof(rates) / sizeof(rates[0]); index++) {
+        NSString *title = titles[@(llroundf(rates[index] * 100.0f))] ?: YTKACESpeedText(rates[index]);
+        id option = ((id (*)(id, SEL, id, float))objc_msgSend)(
+            [optionClass alloc], initializer, title, rates[index]);
+        if (option != nil) [options addObject:option];
+    }
+    if (options.count != 0) [controller setValue:[options copy] forKey:@"_options"];
+    return controller;
+}
+
+static id YTKACESpeedValue(id object, NSString *name) {
+    SEL selector = NSSelectorFromString(name);
+    return [object respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
+}
+
+void YTKACERouteSpeedMenuItem(id renderers, id actions, UIView *view, id responder) {
+    SEL open = NSSelectorFromString(@"didPressVarispeed:");
+    SEL extensionSelector = NSSelectorFromString(@"messageForFieldNumber:");
+    if (![renderers isKindOfClass:NSArray.class] || ![actions isKindOfClass:NSArray.class] ||
+        ![responder respondsToSelector:open]) {
+        return;
+    }
+    NSArray *items = renderers;
+    NSArray *built = actions;
+    for (NSUInteger index = 0; index < items.count && index < built.count; index++) {
+        id options = YTKACESpeedValue(YTKACESpeedValue(items[index], @"elementRenderer"), @"compatibilityOptions");
+        if (![options respondsToSelector:extensionSelector]) continue;
+        id extension = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(options, extensionSelector, 396644439);
+        id identifier = YTKACESpeedValue(extension, @"menuItemIdentifier");
+        if (![identifier isKindOfClass:NSString.class] ||
+            ![identifier isEqualToString:@"menu_item_playback_speed"]) {
+            continue;
+        }
+        id action = built[index];
+        SEL setHandler = NSSelectorFromString(@"setHandler:");
+        if (![action respondsToSelector:setHandler]) return;
+        __weak id weakResponder = responder;
+        __weak UIView *weakView = view;
+        dispatch_block_t handler = ^{
+            id target = weakResponder;
+            if ([target respondsToSelector:open]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(target, open, weakView);
+            }
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(action, setHandler, handler);
+        @try {
+            UIView *elementView = [YTKACESpeedValue(action, @"button") valueForKey:@"_elementView"];
+            if ([elementView isKindOfClass:UIView.class]) elementView.userInteractionEnabled = NO;
+        } @catch (__unused NSException *exception) {
+        }
+        return;
+    }
 }
 
 void YTKACEInstallSpeedHooks(void) {
-    if (YTKACEFeatureEnabled(YTKACESpeedKey)) {
+    YTKACEInstallInstanceHook(@"YTVarispeedSwitchControllerImpl", @"init",
+                              (IMP)YTKACEVarispeedInit, &OriginalVarispeedInit);
+    YTKACEInstallHoldSpeedHooks();
+    if (YTKACERateCeilingRaised()) {
         YTKACEInstallMaximumRateHooks();
     }
+    (void)YTKACESpeedCoordinator.sharedCoordinator;
 
     YTKACERegisterOverlayConfigurator(@"speed", ^(UIView *overlay, UIStackView *stack) {
         YTKACESpeedCoordinator *coordinator = YTKACESpeedCoordinator.sharedCoordinator;
@@ -345,7 +908,7 @@ void YTKACEInstallSpeedHooks(void) {
             @"YTKACE Speed",
             @"speedometer",
             coordinator,
-            @selector(reset)
+            @selector(valueTapped:)
         );
         UIButton *plus = YTKACEOverlayButton(
             stack,
@@ -357,8 +920,17 @@ void YTKACEInstallSpeedHooks(void) {
         [minus setImage:YTKACESpeedButtonImage(NO) forState:UIControlStateNormal];
         [plus setImage:YTKACESpeedButtonImage(YES) forState:UIControlStateNormal];
         coordinator.valueButton = value;
-        [value setTitle:YTKACESpeedText(coordinator.currentRate)
-               forState:UIControlStateNormal];
+        YTKACESetSpeedTitle(value, YTKACESpeedText(coordinator.currentRate));
+        BOOL hasHold = NO;
+        for (UIGestureRecognizer *recognizer in value.gestureRecognizers) {
+            if ([recognizer isKindOfClass:UILongPressGestureRecognizer.class]) hasHold = YES;
+        }
+        if (!hasHold) {
+            UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:coordinator action:@selector(valueHeld:)];
+            hold.minimumPressDuration = 0.4;
+            [value addGestureRecognizer:hold];
+        }
         [value setImage:nil forState:UIControlStateNormal];
         [value setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         value.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
@@ -373,8 +945,8 @@ void YTKACEInstallSpeedHooks(void) {
         [value sizeToFit];
 
         BOOL hidden = !YTKACEFeatureEnabled(YTKACESpeedKey);
-        minus.hidden = hidden;
+        minus.hidden = hidden || YTKACESpeedMenuStyle();
         value.hidden = hidden;
-        plus.hidden = hidden;
+        plus.hidden = hidden || YTKACESpeedMenuStyle();
     });
 }

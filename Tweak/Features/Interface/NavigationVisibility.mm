@@ -1,3 +1,4 @@
+#import "OpenLink.h"
 #import "NavigationVisibility.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
@@ -12,6 +13,9 @@ static IMP OriginalHeaderLogoSetHidden;
 static IMP OriginalLogoViewSetHidden;
 static IMP OriginalYTImageSetHidden;
 static IMP OriginalQTMButtonLayout;
+static IMP OriginalQTMButtonSetHidden;
+static IMP OriginalQTMButtonSetIdentifier;
+static IMP OriginalQTMButtonDidMoveToWindow;
 static IMP OriginalQTMButtonSetTint;
 static IMP OriginalQTMButtonSetImage;
 static IMP OriginalNavigationImageSetTint;
@@ -84,15 +88,35 @@ static void YTKACESetNavigationHidden(UIView *view, BOOL hidden) {
     }
 }
 
-static id YTKACENotificationButton(id receiver, SEL selector) {
+static BOOL YTKACEIsMessagesToken(NSString *token) {
+    return [token containsString:@"id.connections.inbox.button"] ||
+        [token containsString:@"connectionsinboxbutton"] ||
+        [token containsString:@"connections_inbox"] ||
+        [token containsString:@"messages_inbox"] ||
+        [token containsString:@"messagebutton"] ||
+        [token containsString:@"messages button"] ||
+        [token containsString:@"chatbutton"] ||
+        [token containsString:@"inboxbutton"];
+}
+
+static id YTKACENavigationButton(id receiver, SEL selector) {
     IMP original = YTKACENavigationOriginal(receiver, selector);
     id value = original == NULL
         ? nil
         : ((id (*)(id, SEL))original)(receiver, selector);
     if ([value isKindOfClass:UIView.class]) {
+        NSString *selectorName = NSStringFromSelector(selector).lowercaseString;
+        BOOL messages = YTKACEIsMessagesToken(selectorName) ||
+            [selectorName isEqualToString:@"connectionsbutton"] ||
+            [selectorName isEqualToString:@"messagesbutton"] ||
+            [selectorName isEqualToString:@"messagebutton"] ||
+            [selectorName isEqualToString:@"chatbutton"] ||
+            [selectorName isEqualToString:@"inboxbutton"];
         YTKACESetNavigationHidden(
             value,
-            YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.NotificationsHidden")
+            YTKACEFeatureEnabled(messages
+                ? @"YTKACE.Preference.Navigation.MessagesHidden"
+                : @"YTKACE.Preference.Navigation.NotificationsHidden")
         );
     }
     return value;
@@ -108,9 +132,19 @@ static void YTKACEInstallNavigationMethodHooks(void) {
         [@"YTKACENavigationHookTargets." stringByAppendingString:version];
     NSDictionary<NSString *, NSValue *> *replacements = @{
         @"notificationButton":
-            YTKACENavigationIMPValue((IMP)YTKACENotificationButton),
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
         @"newNotificationButton":
-            YTKACENavigationIMPValue((IMP)YTKACENotificationButton)
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
+        @"connectionsButton":
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
+        @"messagesButton":
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
+        @"messageButton":
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
+        @"chatButton":
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton),
+        @"inboxButton":
+            YTKACENavigationIMPValue((IMP)YTKACENavigationButton)
     };
     void (^applyTargets)(NSArray<NSString *> *) =
         ^(NSArray<NSString *> *targets) {
@@ -138,15 +172,17 @@ static void YTKACEInstallNavigationMethodHooks(void) {
 static void YTKACEDiscoverNavigationMethodHooks(void) {
     NSSet<NSString *> *selectors = [NSSet setWithArray:@[
         @"notificationButton",
-        @"newNotificationButton"
+        @"newNotificationButton",
+        @"connectionsButton",
+        @"messagesButton",
+        @"messageButton",
+        @"chatButton",
+        @"inboxButton"
     ]];
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return;
-    Class *classes = (Class *)calloc((size_t)count, sizeof(Class));
-    count = objc_getClassList(classes, count);
     NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
-    for (int index = 0; index < count; index++) {
-        Class cls = classes[index];
+    for (NSString *scanName in YTKACEAppClassNames()) {
+        Class cls = NSClassFromString(scanName);
+        if (cls == Nil) continue;
         unsigned int methodCount = 0;
         Method *methods = class_copyMethodList(cls, &methodCount);
         for (unsigned int methodIndex = 0; methodIndex < methodCount; methodIndex++) {
@@ -159,7 +195,7 @@ static void YTKACEDiscoverNavigationMethodHooks(void) {
         }
         free(methods);
     }
-    free(classes);
+
     NSString *version = NSBundle.mainBundle
         .infoDictionary[@"CFBundleShortVersionString"] ?: @"unknown";
     NSString *cacheKey =
@@ -170,6 +206,18 @@ static void YTKACEDiscoverNavigationMethodHooks(void) {
         YTKACEInstallNavigationMethodHooks();
         YTKACEApplyNavigationWindows();
     });
+}
+
+static BOOL YTKACEMatchesAncestorButton(UIView *view, NSString *accessor) {
+    SEL selector = NSSelectorFromString(accessor);
+    for (UIView *ancestor = view.superview; ancestor != nil;
+         ancestor = ancestor.superview) {
+        if (![ancestor respondsToSelector:selector]) continue;
+        UIView *button = ((id (*)(id, SEL))objc_msgSend)(ancestor, selector);
+        if (![button isKindOfClass:UIView.class]) return NO;
+        return button == view || [view isDescendantOfView:button];
+    }
+    return NO;
 }
 
 static BOOL YTKACENavigationShouldHide(UIView *view) {
@@ -191,12 +239,17 @@ static BOOL YTKACENavigationShouldHide(UIView *view) {
     if (YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.CastHidden") &&
         ([token containsString:@"cast"] ||
          [token containsString:@"airplay"] ||
-         [token containsString:@"routebutton"])) {
+         [token containsString:@"routebutton"] ||
+         YTKACEMatchesAncestorButton(view, @"MDXButton"))) {
         return YES;
     }
     if (YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.NotificationsHidden") &&
         ([token containsString:@"notification"] ||
          [token containsString:@"bell"])) {
+        return YES;
+    }
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.MessagesHidden") &&
+        YTKACEInsideRightNavigation(view) && YTKACEIsMessagesToken(token)) {
         return YES;
     }
     return NO;
@@ -216,7 +269,10 @@ static BOOL YTKACEIsNavigationIcon(UIView *view) {
         [token containsString:@"search"] ||
         [token containsString:@"cast"] ||
         [token containsString:@"airplay"] ||
-        [token containsString:@"routebutton"]) return YES;
+        [token containsString:@"routebutton"] ||
+        (YTKACEInsideRightNavigation(view) && YTKACEIsMessagesToken(token))) {
+        return YES;
+    }
     if (![view isKindOfClass:UIButton.class] &&
         ![view isKindOfClass:UIImageView.class]) return NO;
     for (UIView *ancestor = view.superview; ancestor != nil;
@@ -342,8 +398,12 @@ static void YTKACEApplyNavigationSelectors(id owner) {
             @"notificationButton", @"newNotificationButton",
             @"notificationBellButton", @"notificationBellView"
         ],
+        @"YTKACE.Preference.Navigation.MessagesHidden": @[
+            @"connectionsButton", @"messagesButton", @"messageButton",
+            @"chatButton", @"inboxButton"
+        ],
         @"YTKACE.Preference.Navigation.SearchHidden": @[@"searchButton"],
-        @"YTKACE.Preference.Navigation.CastHidden": @[@"castButton"],
+        @"YTKACE.Preference.Navigation.CastHidden": @[@"castButton", @"MDXButton"],
         @"YTKACE.Preference.Navigation.AccountHidden": @[@"accountButton", @"avatarButton"]
     };
     for (NSString *key in groups) {
@@ -366,6 +426,7 @@ void YTKACEApplyRightNavigationVisibility(UIView *view) {
     }
     [YTKACENavigationOwners addObject:view];
     YTKACEApplyNavigationSelectors(view);
+    YTKACEAttachOpenLink(YTKACENavigationValue(view, @"searchButton"));
     YTKACEApplyNavigationTree(view);
 }
 
@@ -444,29 +505,68 @@ static void YTKACEYTImageSetHidden(UIView *receiver,
     }
 }
 
+// The setting that hides this top bar button, if any. Ids first, since
+// labels change with the app language.
+static NSString *YTKACEQTMButtonHideKey(UIView *receiver) {
+    NSString *identifier = receiver.accessibilityIdentifier.lowercaseString;
+    NSString *label = receiver.accessibilityLabel.lowercaseString;
+    if ([identifier isEqualToString:@"id.connections.inbox.button"] ||
+        [label isEqualToString:@"messages"] ||
+        [label isEqualToString:@"message"] ||
+        [label isEqualToString:@"chat"] ||
+        [label isEqualToString:@"inbox"]) {
+        return @"YTKACE.Preference.Navigation.MessagesHidden";
+    }
+    if ([identifier isEqualToString:@"id.ui.navigation.search.button"] ||
+        [label isEqualToString:@"search"]) {
+        return @"YTKACE.Preference.Navigation.SearchHidden";
+    }
+    if ([label isEqualToString:@"notifications"] ||
+        [label isEqualToString:@"notification"]) {
+        return @"YTKACE.Preference.Navigation.NotificationsHidden";
+    }
+    return nil;
+}
+
 static void YTKACEQTMButtonLayout(UIView *receiver, SEL selector) {
     if (OriginalQTMButtonLayout != NULL) {
         ((void (*)(id, SEL))OriginalQTMButtonLayout)(receiver, selector);
     }
-    NSString *label = receiver.accessibilityLabel.lowercaseString;
-    if ([label isEqualToString:@"notifications"] ||
-        [label isEqualToString:@"notification"]) {
-        YTKACESetNavigationHidden(
-            receiver,
-            YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.NotificationsHidden")
-        );
-    } else if ([label isEqualToString:@"search"] ||
-               [receiver.accessibilityIdentifier
-                   isEqualToString:@"id.ui.navigation.search.button"]) {
-        YTKACESetNavigationHidden(
-            receiver,
-            YTKACEFeatureEnabled(@"YTKACE.Preference.Navigation.SearchHidden")
-        );
-    }
+    NSString *key = YTKACEQTMButtonHideKey(receiver);
+    if (key != nil) YTKACESetNavigationHidden(receiver, YTKACEFeatureEnabled(key));
     if (YTKACEFeatureEnabled(YTKACEOLEDKey) &&
         YTKACEIsNavigationIcon(receiver)) {
         YTKACEApplyNavigationTint(receiver,
                                   YTKACENavigationForeground(receiver));
+    }
+}
+
+// Some tabs (You) show their top bar buttons again after layout, so keep
+// hidden buttons hidden here too.
+static void YTKACEQTMButtonSetHidden(UIView *receiver, SEL selector, BOOL hidden) {
+    if (!hidden) {
+        NSString *key = YTKACEQTMButtonHideKey(receiver);
+        if (key != nil && YTKACEFeatureEnabled(key) &&
+            YTKACEInsideRightNavigation(receiver)) hidden = YES;
+    }
+    ((void (*)(id, SEL, BOOL))OriginalQTMButtonSetHidden)(receiver, selector, hidden);
+}
+
+// YouTube sets the id after the button is laid out, so check again then.
+static void YTKACEQTMButtonSetIdentifier(UIView *receiver, SEL selector, NSString *value) {
+    ((void (*)(id, SEL, id))OriginalQTMButtonSetIdentifier)(receiver, selector, value);
+    NSString *key = YTKACEQTMButtonHideKey(receiver);
+    if (key != nil && YTKACEFeatureEnabled(key) && YTKACEInsideRightNavigation(receiver)) {
+        YTKACESetNavigationHidden(receiver, YES);
+    }
+}
+
+static void YTKACEQTMButtonDidMoveToWindow(UIView *receiver, SEL selector) {
+    ((void (*)(id, SEL))OriginalQTMButtonDidMoveToWindow)(receiver, selector);
+    if (receiver.window == nil) return;
+    NSString *key = YTKACEQTMButtonHideKey(receiver);
+    if (key != nil && YTKACEFeatureEnabled(key) && YTKACEInsideRightNavigation(receiver)) {
+        YTKACESetNavigationHidden(receiver, YES);
     }
 }
 
@@ -604,6 +704,18 @@ void YTKACEInstallNavigationVisibilityHooks(void) {
                               @"layoutSubviews",
                               (IMP)YTKACEQTMButtonLayout,
                               &OriginalQTMButtonLayout);
+    YTKACEInstallInstanceHook(@"YTQTMButton",
+                              @"setHidden:",
+                              (IMP)YTKACEQTMButtonSetHidden,
+                              &OriginalQTMButtonSetHidden);
+    YTKACEInstallInstanceHook(@"YTQTMButton",
+                              @"setAccessibilityIdentifier:",
+                              (IMP)YTKACEQTMButtonSetIdentifier,
+                              &OriginalQTMButtonSetIdentifier);
+    YTKACEInstallInstanceHook(@"YTQTMButton",
+                              @"didMoveToWindow",
+                              (IMP)YTKACEQTMButtonDidMoveToWindow,
+                              &OriginalQTMButtonDidMoveToWindow);
     YTKACEInstallInstanceHook(@"YTQTMButton",
                               @"setTintColor:",
                               (IMP)YTKACEQTMButtonSetTint,

@@ -1,5 +1,6 @@
 #import "Preferences.h"
 #import "Localization.h"
+#import "../Features/Downloads/SABRDownloader.h"
 
 #import <UIKit/UIKit.h>
 
@@ -10,8 +11,10 @@ NSString * const YTKACESponsorBlockKey = @"YTKACE.Preference.SponsorBlock.Enable
 NSString * const YTKACEDownloadKey = @"YTKACE.Preference.Downloads.Enabled";
 NSString * const YTKACEBackgroundPlaybackKey = @"YTKACE.Preference.Playback.BackgroundAudio";
 NSString * const YTKACEPiPKey = @"YTKACE.Preference.Player.PiP";
+NSString * const YTKACEFullscreenOrientationKey = @"YTKACE.Preference.Player.FullscreenOrientation";
 NSString * const YTKACESpeedKey = @"YTKACE.Preference.Player.SpeedControls";
 NSString * const YTKACELoopKey = @"YTKACE.Preference.Player.Loop";
+NSString * const YTKACESleepTimerKey = @"YTKACE.Preference.Player.SleepTimer";
 NSString * const YTKACEPreferencesDidChangeNotification =
     @"YTKACEPreferencesDidChangeNotification";
 
@@ -38,33 +41,140 @@ static void YTKACEAnnouncePreferenceChange(NSString *key) {
 }
 
 void YTKACERegisterDefaults(void) {
+    id legacyBrightnessSide = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Gestures.BrightnessSide"];
+    id legacyVolumeSide = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Gestures.VolumeSide"];
+    BOOL hasLeftAction = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Gestures.LeftAction"] != nil;
+    BOOL hasRightAction = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Gestures.RightAction"] != nil;
+    id legacyDownloadButton = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Downloads.Enabled"];
+    BOOL hasPlacement = [YTKACEDefaults()
+        objectForKey:@"YTKACE.Preference.Downloads.Placement"] != nil;
     [YTKACEDefaults() registerDefaults:@{
         YTKACEMasterEnabledKey: @YES,
         YTKACENoAdsKey: @YES,
+        @"YTKACE.Preference.Tabs.DuoNativeBar": @NO,
+        @"YTKACE.Preference.Player.DuoDeskSplit": @NO,
+        @"YTKACE.Preference.Player.DuoStatusBarHidden": @NO,
         YTKACEOLEDKey: @NO,
         YTKACEDownloadKey: @NO,
-        YTKACEBackgroundPlaybackKey: @NO,
+        YTKACEBackgroundPlaybackKey: @YES,
         YTKACEPiPKey: @NO,
         YTKACESpeedKey: @NO,
         YTKACELoopKey: @NO,
+        @"YTKACE.Preference.Player.QualityButton": @NO,
+        @"YTKACE.Preference.Player.QualityButtonStyle": @0,
+        @"YTKACE.Preference.Playback.YouThereDisabled": @NO,
+        @"YTKACE.Preference.Playback.BlockHeartbeat": @NO,
+        @"YTKACE.Preference.Player.AutoFullscreen": @NO,
+        @"YTKACE.Preference.Player.AutoFullscreenDuoOpenOnly": @NO,
+        YTKACEFullscreenOrientationKey: @(YTKACEFullscreenOrientationNeither),
+        @"YTKACE.Preference.Player.ExitFullscreenAtEnd": @NO,
+        @"YTKACE.Preference.Player.NotchSafeVideo": @NO,
+        @"YTKACE.Preference.Player.AmbientDisabled": @NO,
+        @"YTKACE.Preference.Feed.AISummariesHidden": @NO,
+        @"YTKACE.Preference.Gestures.SwipeToSeek": @NO,
+        @"YTKACE.Preference.Gestures.SwipeSeekRange": @90,
+        @"YTKACE.Preference.Gestures.SwipeSeekWholeLimit": @0,
         @"YTKACE.Preference.Playback.CustomDoubleTap": @NO,
         @"YTKACE.Preference.Playback.TapToSeek": @NO,
         @"YTKACE.Preference.Sharing.NativeSheet": @NO,
+        @"YTKACE.Preference.Playback.OpenPaused": @NO,
+        @"YTKACE.Preference.Playback.Transcript": @NO,
+        @"YTKACE.Preference.Downloads.Subtitles": @NO,
+        @"YTKACE.Preference.Playback.CaptionLanguage": @"",
+        @"YTKACE.Preference.Shorts.PinchFullscreen": @NO,
         @"YTKACE.Preference.Shorts.RemixHidden": @NO,
         @"YTKACE.Preference.Shorts.ShareHidden": @NO,
+        @"YTKACE.Preference.Shorts.SaveHidden": @NO,
+        @"YTKACE.Preference.Downloads.PlaylistEnabled": @NO,
+        @"YTKACE.Preference.Downloads.Placement": @0,
         @"YTKACE.Preference.Shorts.CommentsHidden": @NO,
         @"YTKACE.Preference.Shorts.LikeHidden": @NO,
         @"YTKACE.Preference.Shorts.SoundHidden": @NO,
+        @"YTKACE.Preference.Shorts.LiveHidden": @NO,
+        @"YTKACE.Preference.Shorts.PostsHidden": @NO,
         @"YTKACE.Preference.Shorts.DownloadPosition": @0,
+        @"YTKACE.Preference.Overlay.ProductsHidden": @NO,
+        @"YTKACE.Preference.Player.HoldSpeedSwipe": @NO,
+        @"YTKACE.Preference.Shorts.AutoScrollWaitForComments": @NO,
+        @"YTKACE.Preference.Overlay.MoreVideosHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.LikeHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.DislikeHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.CommentsHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.SaveHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.ShareHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.AskHidden": @NO,
+        @"YTKACE.Preference.Fullscreen.OverflowHidden": @NO,
+        @"YTKACE.Preference.Feed.CommunityPostsHidden": @NO,
+        @"YTKACE.Preference.Feed.ChannelPostsKept": @NO,
+        @"YTKACE.Preference.Feed.HorizontalShelvesHidden": @NO,
+        @"YTKACE.Preference.Feed.MixesHidden": @NO,
+        @"YTKACE.Preference.Feed.HomeLiveHidden": @NO,
+        @"YTKACE.Preference.Feed.PlayablesHidden": @NO,
+        @"YTKACE.Preference.Navigation.MessagesHidden": @NO,
+        @"YTKACE.Preference.Navigation.HoldSearchOpenLink": @NO,
+        @"YTKACE.Preference.ActionBar.LikeHidden": @NO,
+        @"YTKACE.Preference.ActionBar.DislikeHidden": @NO,
+        @"YTKACE.Preference.ActionBar.ReturnDislike": @NO,
+        @"YTKACE.Preference.ActionBar.ReturnDislikeVotes": @NO,
+        @"YTKACE.Preference.Shorts.DislikeCount": @NO,
+        @"YTKACE.Preference.ActionBar.ShareHidden": @NO,
+        @"YTKACE.Preference.ActionBar.DownloadHidden": @NO,
+        @"YTKACE.Preference.ActionBar.SaveHidden": @NO,
+        @"YTKACE.Preference.ActionBar.ClipHidden": @NO,
+        @"YTKACE.Preference.ActionBar.RemixHidden": @NO,
+        @"YTKACE.Preference.ActionBar.ThanksHidden": @NO,
+        @"YTKACE.Preference.ActionBar.HypeHidden": @NO,
+        @"YTKACE.Preference.ActionBar.ReportHidden": @NO,
+        @"YTKACE.Preference.ActionBar.AskHidden": @NO,
+        @"YTKACE.Preference.ActionBar.OverflowHidden": @NO,
+        @"YTKACE.Preference.Overlay.FullscreenActionsHidden": @NO,
+        @"YTKACE.Preference.Player.HoldSpeedEnabled": @NO,
+        @"YTKACE.Preference.Player.HoldSpeedRate": @2.0,
+        @"YTKACE.Preference.Gestures.LandscapeOnly": @NO,
         @"YTKACE.Preference.Profiles.Preview": @YES,
+        @"YTKACE.Preference.Posts.SaveImage": @YES,
+        @"YTKACE.Preference.Downloads.SaveLocation": @0,
         @"YTKACE.Preference.Appearance.LaunchAnimationDisabled": @NO,
+        @"YTKACE.Preference.Player.StartRate": @0,
+        @"YTKACE.Preference.Player.CustomRate": @1.5,
         @"YTKACE.Preference.Playback.DoubleTapSeconds": @10.0,
         @"YTKACE.Preference.Gestures.HoldSeekSeconds": @10.0,
         @"YTKACE.Preference.Gestures.VolumeSide": @2,
         @"YTKACE.Preference.Gestures.BrightnessSide": @2,
-        @"YTKACE.Preference.Tabs.Startup": @0,
+        @"YTKACE.Preference.Gestures.Enabled": @NO,
+        @"YTKACE.Preference.Gestures.ActivationArea": @20.0,
+        @"YTKACE.Preference.Gestures.LeftAction": @0,
+        @"YTKACE.Preference.Gestures.RightAction": @0,
+        @"YTKACE.Preference.Gestures.HUDEnabled": @YES,
+        @"YTKACE.Preference.Gestures.HUDSize": @1,
+        @"YTKACE.Preference.Gestures.HUDPosition": @0,
+        @"YTKACE.Preference.Tabs.Startup": @"",
+        @"YTKACE.Preference.Feed.HomeTabsHidden": @NO,
+        @"YTKACE.Preference.Shorts.LimitEnabled": @NO,
+        @"YTKACE.Preference.Shorts.FeedHidden": @NO,
+        @"YTKACE.Preference.Shorts.HomeKept": @NO,
+        @"YTKACE.Preference.Shorts.SubscriptionsKept": @NO,
+        @"YTKACE.Preference.Shorts.SearchKept": @NO,
+        @"YTKACE.Preference.Shorts.ChannelsKept": @NO,
+        @"YTKACE.Preference.Playback.HLSMode": @NO,
+        @"YTKACE.Preference.Playback.Fix": @NO,
+        @"YTKACE.Preference.Shorts.LimitCount": @20,
+        @"YTKACE.Preference.Tabs.FrostedHidden": @NO,
+        @"YTKACE.Preference.Tabs.GlassMinimize": @NO,
+        @"YTKACE.Preference.Tabs.SelectedTint": @0,
+        @"YTKACE.Preference.Glass.Menus": @NO,
+        @"YTKACE.Preference.Glass.Notices": @NO,
+        @"YTKACE.Preference.Glass.Player": @NO,
         @"YTKACE.Preference.Playback.WiFiQuality": @0,
         @"YTKACE.Preference.Playback.CellularQuality": @0,
+        @"YTKACE.Preference.Playback.AirPlayWiFiQuality": @(-1),
+        @"YTKACE.Preference.Playback.AirPlayCellularQuality": @(-1),
+        @"YTKACE.Preference.Playback.LowPowerQuality": @(-1),
         @"YTKACE.Preference.SponsorBlock.Mode": @0,
         @"YTKACE.Preference.SponsorBlock.SkipAlertSeconds": @4.0,
         @"YTKACE.Preference.SponsorBlock.UnskipAlertSeconds": @4.0,
@@ -74,6 +184,7 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Tabs.Hidden.Live": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Gaming": @YES,
         @"YTKACE.Preference.Tabs.Hidden.News": @YES,
+        @"YTKACE.Preference.Tabs.Hidden.Posts": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Sports": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Learning": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Fashion": @YES,
@@ -81,9 +192,44 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Tabs.Hidden.History": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Notifs": @YES,
         @"YTKACE.Preference.Tabs.Hidden.WatchLater": @YES,
+        @"YTKACE.Preference.Tabs.Hidden.CustomPlaylist": @YES,
         @"YTKACE.Preference.Tabs.Order": @[@"home", @"shorts", @"subscriptions", @"library", @"ytkace"]
     }];
+    if (!hasPlacement && [legacyDownloadButton boolValue]) {
+        [YTKACEDefaults() setInteger:1
+                              forKey:@"YTKACE.Preference.Downloads.Placement"];
+    }
+    if ((!hasLeftAction || !hasRightAction) &&
+        (legacyBrightnessSide != nil || legacyVolumeSide != nil)) {
+        NSInteger brightness = legacyBrightnessSide != nil
+            ? [legacyBrightnessSide integerValue] : 2;
+        NSInteger volume = legacyVolumeSide != nil
+            ? [legacyVolumeSide integerValue] : 2;
+        BOOL leftBrightness = brightness == 1;
+        BOOL rightBrightness = brightness == 0;
+        BOOL leftVolume = volume == 1 || volume == 3;
+        BOOL rightVolume = volume == 0 || volume == 3;
+        NSInteger leftAction = leftBrightness && leftVolume
+            ? 3 : (leftVolume ? 2 : (leftBrightness ? 1 : 0));
+        NSInteger rightAction = rightBrightness && rightVolume
+            ? 3 : (rightVolume ? 2 : (rightBrightness ? 1 : 0));
+        if (!hasLeftAction) {
+            [YTKACEDefaults() setInteger:leftAction
+                                  forKey:@"YTKACE.Preference.Gestures.LeftAction"];
+        }
+        if (!hasRightAction) {
+            [YTKACEDefaults() setInteger:rightAction
+                                   forKey:@"YTKACE.Preference.Gestures.RightAction"];
+        }
+    }
     [YTKACEDefaults() setBool:YES forKey:YTKACEMasterEnabledKey];
+    if ([YTKACEDefaults() objectForKey:@"YTKACE.Preference.Shorts.ProductsHidden"] != nil) {
+        if ([YTKACEDefaults() boolForKey:@"YTKACE.Preference.Shorts.ProductsHidden"]) {
+            [YTKACEDefaults() setBool:YES
+                               forKey:@"YTKACE.Preference.Overlay.ProductsHidden"];
+        }
+        [YTKACEDefaults() removeObjectForKey:@"YTKACE.Preference.Shorts.ProductsHidden"];
+    }
     if ([YTKACEDefaults() boolForKey:@"YTKACE.Preference.Downloads.ClearOnStartup"]) {
         NSDate *lastClear = [YTKACEDefaults() objectForKey:@"YTKACE.Preference.Downloads.LastCacheClear"];
         if (![lastClear isKindOfClass:NSDate.class] ||
@@ -92,10 +238,20 @@ void YTKACERegisterDefaults(void) {
                 URLByAppendingPathComponent:@"Cache"
                                 isDirectory:YES];
             [NSFileManager.defaultManager removeItemAtURL:cache error:nil];
+            YTKACEPurgeSystemCaches();
             [YTKACEDefaults() setObject:NSDate.date
                                  forKey:@"YTKACE.Preference.Downloads.LastCacheClear"];
         }
     }
+    YTKACEPurgeDownloadScratch(NO);
+}
+
+NSInteger YTKACEDownloadPlacement(void) {
+    return [YTKACEDefaults() integerForKey:@"YTKACE.Preference.Downloads.Placement"];
+}
+
+BOOL YTKACEDownloadsEnabled(void) {
+    return YTKACEDownloadPlacement() != 0;
 }
 
 BOOL YTKACEMasterEnabled(void) {
@@ -247,6 +403,35 @@ static void YTKACERepairDownloads(NSURL *root) {
         [manager removeItemAtURL:[downloads URLByAppendingPathComponent:name isDirectory:YES]
                            error:nil];
     }
+}
+
+NSUInteger YTKACEPurgeSystemCaches(void) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSArray<NSURL *> *roots = [manager URLsForDirectory:NSCachesDirectory
+                                             inDomains:NSUserDomainMask];
+    NSUInteger freed = 0;
+    for (NSURL *root in roots) {
+        NSArray<NSURL *> *entries = [manager contentsOfDirectoryAtURL:root
+            includingPropertiesForKeys:@[NSURLTotalFileAllocatedSizeKey]
+                               options:0 error:nil];
+        for (NSURL *entry in entries) {
+            NSDirectoryEnumerator *walker = [manager enumeratorAtURL:entry
+                includingPropertiesForKeys:@[NSURLTotalFileAllocatedSizeKey]
+                                   options:0 errorHandler:nil];
+            NSNumber *own = nil;
+            [entry getResourceValue:&own forKey:NSURLTotalFileAllocatedSizeKey
+                              error:nil];
+            freed += own.unsignedIntegerValue;
+            for (NSURL *child in walker) {
+                NSNumber *size = nil;
+                [child getResourceValue:&size
+                                 forKey:NSURLTotalFileAllocatedSizeKey error:nil];
+                freed += size.unsignedIntegerValue;
+            }
+            [manager removeItemAtURL:entry error:nil];
+        }
+    }
+    return freed;
 }
 
 NSURL *YTKACEApplicationSupportDirectory(void) {
