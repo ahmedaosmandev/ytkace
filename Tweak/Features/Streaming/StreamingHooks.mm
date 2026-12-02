@@ -1,10 +1,17 @@
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
+#import "../Downloads/DownloadLog.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 static IMP OriginalLegacyQuality;
 static IMP OriginalSetUserSelectableFormats;
@@ -56,6 +63,16 @@ static NSArray<NSString *> *YTKACEQualityLabels(void) {
              @"360p", @"240p", @"144p"];
 }
 
+// AirPlay video, AirPlay audio or a mirrored screen.
+static BOOL YTKACEExternalPlayback(void) {
+    if (UIScreen.screens.count > 1) return YES;
+    for (AVAudioSessionPortDescription *output in
+         AVAudioSession.sharedInstance.currentRoute.outputs) {
+        if ([output.portType isEqualToString:AVAudioSessionPortAirPlay]) return YES;
+    }
+    return NO;
+}
+
 static NSInteger YTKACEQualityIndex(void) {
     SCNetworkReachabilityRef reachability =
         SCNetworkReachabilityCreateWithName(NULL, "youtube.com");
@@ -69,10 +86,25 @@ static NSInteger YTKACEQualityIndex(void) {
         (flags & kSCNetworkReachabilityFlagsIsWWAN) != 0;
     BOOL onWiFi = !onCellular;
     NSString *key = onWiFi ? @"YTKACE.Preference.Playback.WiFiQuality" : @"YTKACE.Preference.Playback.CellularQuality";
-    id value = YTKACEPreferenceObject(key);
-    NSInteger index = [value respondsToSelector:@selector(integerValue)]
-        ? [value integerValue] : 0;
-    return index >= 0 && index < (NSInteger)YTKACEQualityLabels().count ? index : 0;
+    NSInteger count = (NSInteger)YTKACEQualityLabels().count;
+    // Low Power Mode, then AirPlay, then the network. -1 (Off) falls through.
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    if (NSProcessInfo.processInfo.lowPowerModeEnabled) {
+        [keys addObject:@"YTKACE.Preference.Playback.LowPowerQuality"];
+    }
+    if (YTKACEExternalPlayback()) {
+        [keys addObject:onWiFi ? @"YTKACE.Preference.Playback.AirPlayWiFiQuality"
+                               : @"YTKACE.Preference.Playback.AirPlayCellularQuality"];
+    }
+    [keys addObject:key];
+    for (NSString *candidate in keys) {
+        id value = YTKACEPreferenceObject(candidate);
+        NSInteger index = [value respondsToSelector:@selector(integerValue)]
+            ? [value integerValue] : (candidate == key ? 0 : -1);
+        if (index < 0 && candidate != key) continue;
+        return index >= 0 && index < count ? index : 0;
+    }
+    return 0;
 }
 
 static NSInteger YTKACEResolution(NSString *label) {
@@ -94,6 +126,10 @@ static NSString *YTKACETargetQualityLabel(NSArray *formats, NSString *target) {
         if ([label isEqualToString:target]) {
             return label;
         }
+        if ([label rangeOfString:@"Premium"
+                         options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            continue;
+        }
         NSInteger resolution = YTKACEResolution(label);
         NSInteger distance = labs(resolution - targetResolution);
         if (resolution > 0 && distance < nearestDistance) {
@@ -103,6 +139,8 @@ static NSString *YTKACETargetQualityLabel(NSArray *formats, NSString *target) {
     }
     return nearest;
 }
+
+static __weak id YTKACEQualityController;
 
 static void YTKACEApplyPreferredQuality(id controller) {
     NSInteger index = YTKACEQualityIndex();
@@ -135,6 +173,20 @@ static void YTKACEApplyPreferredQuality(id controller) {
     }
 }
 
+BOOL YTKACEPlayerIsShorts(id player) {
+    SEL parentSelector = NSSelectorFromString(@"parentViewController");
+    id current = player;
+    for (NSUInteger depth = 0; current != nil && depth < 6; depth++) {
+        NSString *name = NSStringFromClass(object_getClass(current));
+        if ([name containsString:@"Reel"] || [name containsString:@"Shorts"]) {
+            return YES;
+        }
+        if (![current respondsToSelector:parentSelector]) break;
+        current = ((id (*)(id, SEL))objc_msgSend)(current, parentSelector);
+    }
+    return NO;
+}
+
 static void YTKACEDidLoadContentPlaybackData(id receiver,
                                               SEL selector,
                                               id playbackController,
@@ -147,11 +199,111 @@ static void YTKACEDidLoadContentPlaybackData(id receiver,
         YTKACEQualityIndex() == 0) {
         return;
     }
+    if (YTKACEPlayerIsShorts(receiver)) {
+        return;
+    }
+    YTKACEQualityController = receiver;
     __weak id weakReceiver = receiver;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         YTKACEApplyPreferredQuality(weakReceiver);
     });
+}
+
+// AirPlay or Low Power Mode changed during a video.
+static void YTKACEQualityScenarioChanged(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static NSInteger lastIndex = -1;
+        NSInteger index = YTKACEQualityIndex();
+        if (index == lastIndex) return;
+        BOOL first = lastIndex == -1;
+        lastIndex = index;
+        id controller = YTKACEQualityController;
+        if (!first && index != 0 && controller != nil) YTKACEApplyPreferredQuality(controller);
+    });
+}
+
+static void YTKACEObserveQualityScenario(void) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[AVAudioSessionRouteChangeNotification,
+                                      UIScreenDidConnectNotification,
+                                      UIScreenDidDisconnectNotification,
+                                      NSProcessInfoPowerStateDidChangeNotification]) {
+        [center addObserverForName:name object:nil queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            YTKACEQualityScenarioChanged();
+        }];
+    }
+    YTKACEQualityScenarioChanged();
+}
+
+
+
+
+static IMP OriginalAVEligibleForHDR;
+static IMP OriginalAVAvailableHDRModes;
+
+static BOOL YTKACECallerIsYouTube(const void *address) {
+    static const void *mainBase;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        for (uint32_t index = 0; index < _dyld_image_count(); index++) {
+            const struct mach_header *header = _dyld_get_image_header(index);
+            if (header != NULL && header->filetype == MH_EXECUTE) {
+                mainBase = header;
+                break;
+            }
+        }
+    });
+    Dl_info info;
+    return address != NULL && mainBase != NULL &&
+        dladdr(address, &info) != 0 && info.dli_fbase == mainBase;
+}
+
+static BOOL YTKACEHDRSuppressed(const void *caller) {
+    return YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.HDRDisabled") &&
+        YTKACECallerIsYouTube(caller);
+}
+
+static BOOL YTKACEAVEligibleForHDR(id receiver, SEL selector) {
+    if (YTKACEHDRSuppressed(__builtin_return_address(0))) return NO;
+    return OriginalAVEligibleForHDR != NULL
+        ? ((BOOL (*)(id, SEL))OriginalAVEligibleForHDR)(receiver, selector) : NO;
+}
+
+static NSInteger YTKACEAVAvailableHDRModes(id receiver, SEL selector) {
+    if (YTKACEHDRSuppressed(__builtin_return_address(0))) return 0;
+    return OriginalAVAvailableHDRModes != NULL
+        ? ((NSInteger (*)(id, SEL))OriginalAVAvailableHDRModes)(receiver, selector) : 0;
+}
+
+
+static NSArray *YTKACEFormatsWithoutPremium(NSArray *formats) {
+    if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.PremiumQualityHidden") ||
+        ![formats isKindOfClass:NSArray.class]) {
+        return formats;
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    for (id format in formats) {
+        id label = YTKACEValue(format, @"qualityLabel");
+        if ([label isKindOfClass:NSString.class] &&
+            [label rangeOfString:@"Premium"
+                         options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            continue;
+        }
+        [kept addObject:format];
+    }
+    return kept.count != 0 ? kept : formats;
+}
+
+static IMP OriginalRedesignedSetFormats;
+
+static void YTKACERedesignedSetFormats(id receiver, SEL selector, NSArray *formats) {
+    NSArray *selected = YTKACEFormatsWithoutPremium(formats);
+    if (OriginalRedesignedSetFormats != NULL) {
+        ((void (*)(id, SEL, id))OriginalRedesignedSetFormats)(receiver, selector,
+                                                              selected);
+    }
 }
 
 static void YTKACESetUserSelectableFormats(id receiver,
@@ -192,6 +344,7 @@ static void YTKACESetUserSelectableFormats(id receiver,
             }
         }
     }
+    selectedFormats = YTKACEFormatsWithoutPremium(selectedFormats);
     if (OriginalSetUserSelectableFormats != NULL) {
         ((void (*)(id, SEL, id))OriginalSetUserSelectableFormats)(
             receiver, selector, selectedFormats);
@@ -253,12 +406,28 @@ static void YTKACEQualityHandleTap(id receiver, SEL selector) {
     }
 }
 
+static BOOL YTKACEAutoplayIsQueueConfig(id receiver) {
+    NSString *name = NSStringFromClass(object_getClass(receiver));
+    return [name containsString:@"QueueConfig"] ||
+        [name containsString:@"GaplessPlaybackCoordinator"];
+}
+
 static BOOL YTKACEAutoplayValue(id receiver, SEL selector) {
-    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.AutoplayDisabled")) {
-        return NO;
+    const BOOL disabled =
+        YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.AutoplayDisabled");
+    BOOL result;
+    if (disabled) {
+        result = NO;
+    } else if (YTKACEQueueHasItems() && YTKACEQueueOwnsCurrentVideo() &&
+               !YTKACEAutoplayIsQueueConfig(receiver)) {
+        result = NO;
+    } else {
+        IMP original = YTKACEStreamingOriginal(receiver, selector);
+        result = original != NULL
+            ? ((BOOL (*)(id, SEL))original)(receiver, selector) : NO;
     }
-    IMP original = YTKACEStreamingOriginal(receiver, selector);
-    return original != NULL ? ((BOOL (*)(id, SEL))original)(receiver, selector) : NO;
+
+    return result;
 }
 
 static void YTKACEAutoplaySetter(id receiver, SEL selector, BOOL enabled) {
@@ -285,6 +454,32 @@ static BOOL YTKACECellularQualityValue(id receiver, SEL selector) {
     return original != NULL ? ((BOOL (*)(id, SEL))original)(receiver, selector) : NO;
 }
 
+// YouTube's player config can carry hlsProxyConfig.condensedURLPrefix. When it
+// does, the app adds cnd=<prefix> to every HLS media playlist request and gets
+// back a condensed playlist whose segments are mlhls:// URLs. Each segment then
+// goes receiver -> app -> redirect to googlevideo. Apple receivers follow that
+// redirect. Roku's AirPlay receiver asks for the same segment again and again
+// and never starts. With no prefix the app does not send cnd= and the playlist
+// has plain https segment URLs.
+static NSString *const YTKACEAirPlayRokuFixKey = @"YTKACE.Preference.Playback.AirPlayRokuFix";
+static IMP OriginalCondensedURLPrefix;
+
+static id YTKACECondensedURLPrefix(id receiver, SEL selector) {
+    if (YTKACEFeatureEnabled(YTKACEAirPlayRokuFixKey)) return nil;
+    return OriginalCondensedURLPrefix != NULL
+        ? ((id (*)(id, SEL))OriginalCondensedURLPrefix)(receiver, selector)
+        : nil;
+}
+
+static IMP OriginalHasCondensedURLPrefix;
+
+static BOOL YTKACEHasCondensedURLPrefix(id receiver, SEL selector) {
+    if (YTKACEFeatureEnabled(YTKACEAirPlayRokuFixKey)) return NO;
+    return OriginalHasCondensedURLPrefix != NULL
+        ? ((BOOL (*)(id, SEL))OriginalHasCondensedURLPrefix)(receiver, selector)
+        : NO;
+}
+
 static void YTKACEStoreStreamingOriginal(NSString *className,
                                          NSString *selectorName,
                                          IMP original) {
@@ -299,7 +494,7 @@ static void YTKACEStoreStreamingOriginal(NSString *className,
     }
 }
 
-static void YTKACEInstallBoolGetter(NSString *className,
+static BOOL YTKACEInstallBoolGetter(NSString *className,
                                     NSString *selectorName,
                                     IMP replacement) {
     Class cls = NSClassFromString(className);
@@ -308,20 +503,22 @@ static void YTKACEInstallBoolGetter(NSString *className,
         NSSelectorFromString(selectorName)
     );
     if (method == NULL || method_getNumberOfArguments(method) != 2) {
-        return;
+        return NO;
     }
     char type[8] = {0};
     method_getReturnType(method, type, sizeof(type));
     if (type[0] != 'B' && type[0] != 'c') {
-        return;
+        return NO;
     }
     IMP original = NULL;
-    if (YTKACEInstallInstanceHook(className, selectorName, replacement, &original)) {
-        YTKACEStoreStreamingOriginal(className, selectorName, original);
+    if (!YTKACEInstallInstanceHook(className, selectorName, replacement, &original)) {
+        return NO;
     }
+    YTKACEStoreStreamingOriginal(className, selectorName, original);
+    return YES;
 }
 
-static void YTKACEInstallBoolSetter(NSString *className,
+static BOOL YTKACEInstallBoolSetter(NSString *className,
                                     NSString *selectorName,
                                     IMP replacement) {
     Class cls = NSClassFromString(className);
@@ -330,18 +527,31 @@ static void YTKACEInstallBoolSetter(NSString *className,
         NSSelectorFromString(selectorName)
     );
     if (method == NULL || method_getNumberOfArguments(method) != 3) {
-        return;
+        return NO;
     }
     IMP original = NULL;
-    if (YTKACEInstallInstanceHook(className, selectorName, replacement, &original)) {
-        YTKACEStoreStreamingOriginal(className, selectorName, original);
+    if (!YTKACEInstallInstanceHook(className, selectorName, replacement, &original)) {
+        return NO;
     }
+    YTKACEStoreStreamingOriginal(className, selectorName, original);
+    return YES;
 }
 
 void YTKACEInstallStreamingHooks(void) {
     if (YTKACEStreamingOriginals == nil) {
         YTKACEStreamingOriginals = [NSMutableDictionary dictionary];
     }
+    YTKACEInstallClassHook(@"AVPlayer", @"eligibleForHDRPlayback",
+                           (IMP)YTKACEAVEligibleForHDR, &OriginalAVEligibleForHDR);
+    YTKACEInstallClassHook(@"AVPlayer", @"availableHDRModes",
+                           (IMP)YTKACEAVAvailableHDRModes, &OriginalAVAvailableHDRModes);
+    YTKACEInstallInstanceHook(
+        @"YTVideoQualitySwitchRedesignedController", @"setUserSelectableFormats:",
+        (IMP)YTKACERedesignedSetFormats, &OriginalRedesignedSetFormats);
+    YTKACEInstallInstanceHook(@"YTIHlsProxyConfig", @"condensedURLPrefix",
+                              (IMP)YTKACECondensedURLPrefix, &OriginalCondensedURLPrefix);
+    YTKACEInstallInstanceHook(@"YTIHlsProxyConfig", @"hasCondensedURLPrefix",
+                              (IMP)YTKACEHasCondensedURLPrefix, &OriginalHasCondensedURLPrefix);
 
     Class qualityClass = NSClassFromString(@"YTIMediaQualitySettingsHotConfig");
     Method qualityMethod = qualityClass == Nil ? NULL : class_getInstanceMethod(
@@ -368,12 +578,26 @@ void YTKACEInstallStreamingHooks(void) {
                               @"playbackController:didLoadContentPlaybackData:",
                               (IMP)YTKACEDidLoadContentPlaybackData,
                               &OriginalDidLoadContentPlaybackData);
+    YTKACEObserveQualityScenario();
     YTKACEInstallInstanceHook(@"ELMTouchCommandPropertiesHandler",
                               @"handleTap",
                               (IMP)YTKACEQualityHandleTap,
                               &OriginalQualityHandleTap);
 
     NSArray<NSString *> *autoplayClasses = @[
+        @"YTDefaultQueueConfig",
+        @"YTGaplessPlaybackCoordinator",
+        @"YTAdsControlFlowPlaybackCoordinator",
+        @"YTSettings",
+        @"YTSettingsImpl",
+        @"YTUserDefaults",
+        @"YTAutonavEndscreenController",
+        @"YTMainAppVideoPlayerOverlayViewController",
+        @"YTOverflowMenuView",
+        @"YTOverflowMenuViewController",
+        @"YTWatchFloatingMiniplayerViewController",
+        @"YTWatchMiniBarViewController",
+        @"YTAutoplayAutonavWatchFeedLayoutController",
         @"YTAutoplayAutonavController",
         @"YTAutonavController",
         @"YTLocalPlaybackController",
@@ -384,21 +608,33 @@ void YTKACEInstallStreamingHooks(void) {
         @"autonavEnabled",
         @"isAutoplayEnabled",
         @"autoplayEnabled",
+        @"isAutoplayEnabledForContent",
         @"shouldAutoplay",
         @"shouldStartAutoplay"
     ];
     NSArray<NSString *> *autoplaySetters = @[
         @"setAutonavEnabled:",
-        @"setAutoplayEnabled:"
+        @"setAutoplayEnabled:",
+        @"setIsAutoplayEnabled:"
     ];
+    NSUInteger autoplayBound = 0;
     for (NSString *className in autoplayClasses) {
+        if (NSClassFromString(className) == Nil) continue;
         for (NSString *selectorName in autoplayGetters) {
-            YTKACEInstallBoolGetter(className, selectorName, (IMP)YTKACEAutoplayValue);
+            if (YTKACEInstallBoolGetter(className, selectorName,
+                                        (IMP)YTKACEAutoplayValue)) {
+                autoplayBound++;
+            }
         }
         for (NSString *selectorName in autoplaySetters) {
-            YTKACEInstallBoolSetter(className, selectorName, (IMP)YTKACEAutoplaySetter);
+            if (YTKACEInstallBoolSetter(className, selectorName,
+                                        (IMP)YTKACEAutoplaySetter)) {
+                autoplayBound++;
+            }
         }
     }
+    YTKACEDownloadLog(@"autoplay", @"bound %lu hooks",
+                      (unsigned long)autoplayBound);
 
     NSArray<NSString *> *qualityClasses = @[
         @"YTUserDefaults",

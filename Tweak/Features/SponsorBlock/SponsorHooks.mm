@@ -3,9 +3,11 @@
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
+#import "../../UI/Notice.h"
 #import "../../Runtime/Localization.h"
 #import "../Downloads/DownloadLog.h"
 #import "../../UI/Assets.h"
+#import "../Interface/AiSList.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -28,7 +30,33 @@ static const void *YTKACESponsorRenderedSegmentsAssociation = &YTKACESponsorRend
 static const void *YTKACESponsorMarkerBoundsAssociation = &YTKACESponsorMarkerBoundsAssociation;
 static const void *YTKACESponsorMarkerDurationAssociation = &YTKACESponsorMarkerDurationAssociation;
 static __weak id YTKACECurrentSponsorController;
+static const void *YTKACESponsorWhitelistedAssociation = &YTKACESponsorWhitelistedAssociation;
+static const void *YTKACESponsorHandleAssociation = &YTKACESponsorHandleAssociation;
+static NSString * const YTKACESponsorWhitelistKey = @"YTKACE.Preference.SponsorBlock.Whitelist";
 static NSHashTable<UIView *> *YTKACESponsorBars;
+static BOOL YTKACESponsorTimeUpdatesEnabled;
+static BOOL YTKACEPlaybackTimeNotificationsNeeded;
+static id YTKACEPlaybackPreferenceObserver;
+
+static void YTKACERefreshPlaybackTimePreferenceState(void) {
+    YTKACESponsorTimeUpdatesEnabled =
+        YTKACEFeatureEnabled(YTKACESponsorBlockKey);
+    YTKACEPlaybackTimeNotificationsNeeded =
+        YTKACEFeatureEnabled(@"shortsProgress") ||
+        YTKACEFeatureEnabled(@"autoSkipShorts") ||
+        YTKACEFeatureEnabled(YTKACESpeedKey) ||
+        YTKACEFeatureEnabled(YTKACESleepTimerKey) ||
+        YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.LocalQueue") ||
+        YTKACEFeatureEnabled(@"YTKACE.Preference.Player.ExitFullscreenAtEnd");
+}
+
+static void YTKACEPublishPlaybackTime(id receiver, double time) {
+    if (!YTKACEPlaybackTimeNotificationsNeeded) return;
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:@"YTKACEPlaybackTimeDidChange"
+        object:receiver
+        userInfo:@{@"time": @(time)}];
+}
 
 static id YTKACEObjectMessage(id receiver, NSString *selectorName) {
     SEL selector = NSSelectorFromString(selectorName);
@@ -73,7 +101,7 @@ static NSString *YTKACESponsorCategoryTitle(NSString *category) {
     for (NSDictionary *definition in YTKACESponsorCategoryDefinitions()) {
         if ([definition[@"id"] isEqualToString:category]) return definition[@"title"];
     }
-    return @"Sponsor";
+    return YTKACELocalized(@"Sponsor");
 }
 
 static UIViewController *YTKACETopController(void) {
@@ -109,6 +137,112 @@ static void YTKACESeekToTime(id controller, double time) {
     }
 }
 
+static UIVisualEffectView *YTKACESponsorBannerGlass(UIView *banner) {
+    for (UIView *subview in banner.subviews) {
+        if ([subview isKindOfClass:UIVisualEffectView.class]) return (UIVisualEffectView *)subview;
+    }
+    return nil;
+}
+
+static const void *YTKACESponsorBannerExpired = &YTKACESponsorBannerExpired;
+
+static void YTKACEFadeOutSponsorBanner(UIView *banner) {
+    if (banner == nil || banner.superview == nil) return;
+    for (UIGestureRecognizer *gesture in banner.gestureRecognizers) {
+        if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged) {
+            objc_setAssociatedObject(banner, YTKACESponsorBannerExpired, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+    }
+    UIVisualEffectView *glass = YTKACESponsorBannerGlass(banner);
+    [UIView animateWithDuration:0.25 delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+        banner.alpha = 0.0;
+        banner.transform = CGAffineTransformScale(banner.transform, 0.96, 0.96);
+        glass.effect = nil;
+    } completion:^(__unused BOOL finished) {
+        [banner removeFromSuperview];
+    }];
+}
+
+static void YTKACEFadeInSponsorBanner(UIView *banner) {
+    UIVisualEffectView *glass = YTKACESponsorBannerGlass(banner);
+    UIVisualEffect *effect = glass.effect;
+    [banner.superview layoutIfNeeded];
+    banner.alpha = 0.0;
+    banner.transform = CGAffineTransformMakeScale(0.96, 0.96);
+    glass.effect = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 delay:0.0
+                            options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            banner.alpha = 1.0;
+            banner.transform = CGAffineTransformIdentity;
+            glass.effect = effect;
+        } completion:nil];
+    });
+}
+
+@interface YTKACESponsorBannerSwipe : NSObject
++ (instancetype)shared;
+- (void)panned:(UIPanGestureRecognizer *)pan;
+@end
+
+@implementation YTKACESponsorBannerSwipe
++ (instancetype)shared {
+    static YTKACESponsorBannerSwipe *shared;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ shared = [YTKACESponsorBannerSwipe new]; });
+    return shared;
+}
+- (void)panned:(UIPanGestureRecognizer *)pan {
+    UIView *banner = pan.view;
+    CGPoint move = [pan translationInView:banner.superview];
+    CGFloat dx = move.x;
+    CGFloat dy = MAX(move.y, 0.0);
+    if (pan.state == UIGestureRecognizerStateBegan || pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat distance = MAX(fabs(dx), dy);
+        banner.transform = CGAffineTransformMakeTranslation(dx, dy);
+        banner.alpha = MAX(0.2, 1.0 - distance / 160.0);
+        return;
+    }
+    if (pan.state != UIGestureRecognizerStateEnded && pan.state != UIGestureRecognizerStateCancelled) return;
+    CGPoint velocity = [pan velocityInView:banner.superview];
+    BOOL sideways = fabs(dx) > 70.0 || fabs(velocity.x) > 600.0;
+    BOOL down = dy > 30.0 || velocity.y > 400.0;
+    if (pan.state == UIGestureRecognizerStateEnded && (sideways || down)) {
+        CGAffineTransform away = sideways
+            ? CGAffineTransformMakeTranslation((dx < 0 ? -1.0 : 1.0) * banner.superview.bounds.size.width, dy)
+            : CGAffineTransformMakeTranslation(dx, dy + 120.0);
+        banner.userInteractionEnabled = NO;
+        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            banner.transform = away;
+            banner.alpha = 0.0;
+        } completion:^(__unused BOOL finished) {
+            [banner removeFromSuperview];
+        }];
+        return;
+    }
+    if ([objc_getAssociatedObject(banner, YTKACESponsorBannerExpired) boolValue]) {
+        YTKACEFadeOutSponsorBanner(banner);
+        return;
+    }
+    [UIView animateWithDuration:0.35 delay:0.0 usingSpringWithDamping:0.75 initialSpringVelocity:0.0
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        banner.transform = CGAffineTransformIdentity;
+        banner.alpha = 1.0;
+    } completion:nil];
+}
+@end
+
+static void YTKACEAddSponsorBannerSwipe(UIView *banner) {
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:YTKACESponsorBannerSwipe.shared action:@selector(panned:)];
+    pan.cancelsTouchesInView = YES;
+    [banner addGestureRecognizer:pan];
+}
+
 @interface YTKACESponsorUndoTarget : NSObject
 + (instancetype)sharedTarget;
 @property(nonatomic, weak) id controller;
@@ -129,7 +263,7 @@ static void YTKACESeekToTime(id controller, double time) {
     if (controller != nil) {
         YTKACESeekToTime(controller, self.startTime);
     }
-    [self.banner removeFromSuperview];
+    YTKACEFadeOutSponsorBanner(self.banner);
 }
 @end
 
@@ -144,14 +278,15 @@ static void YTKACEShowSponsorSkippedHUD(id controller, double start, NSString *c
             return;
         }
         YTKACESponsorUndoTarget *target = YTKACESponsorUndoTarget.sharedTarget;
-        [target.banner removeFromSuperview];
+        YTKACEFadeOutSponsorBanner(target.banner);
         UIView *banner = [UIView new];
         banner.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
         banner.layer.cornerRadius = 12.0;
         banner.translatesAutoresizingMaskIntoConstraints = NO;
         UILabel *label = [UILabel new];
-        label.text = [NSString stringWithFormat:@"%@ segment skipped",
-                      YTKACESponsorCategoryTitle(category)];
+        label.text = [NSString stringWithFormat:@"%@ %@",
+                      YTKACESponsorCategoryTitle(category),
+                      YTKACELocalized(@"segment skipped")];
         label.textColor = UIColor.whiteColor;
         label.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
         UIButton *undo = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -167,6 +302,7 @@ static void YTKACEShowSponsorSkippedHUD(id controller, double start, NSString *c
         content.spacing = 18.0;
         content.translatesAutoresizingMaskIntoConstraints = NO;
         [banner addSubview:content];
+        YTKACEApplyGlassBackground(banner, YES);
         [presenter.view addSubview:banner];
         UILayoutGuide *safe = presenter.view.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
@@ -181,6 +317,8 @@ static void YTKACEShowSponsorSkippedHUD(id controller, double start, NSString *c
         target.controller = controller;
         target.startTime = start;
         target.banner = banner;
+        YTKACEAddSponsorBannerSwipe(banner);
+        YTKACEFadeInSponsorBanner(banner);
         NSTimeInterval duration = notificationMode == 0
             ? YTKACESponsorUnskipAlertDuration()
             : YTKACESponsorSkipAlertDuration();
@@ -188,7 +326,7 @@ static void YTKACEShowSponsorSkippedHUD(id controller, double start, NSString *c
             (int64_t)(duration * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
                 if (target.banner == banner) {
-                    [banner removeFromSuperview];
+                    YTKACEFadeOutSponsorBanner(banner);
                 }
             });
     });
@@ -240,7 +378,7 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
             return;
         }
         YTKACESponsorSkipTarget *target = YTKACESponsorSkipTarget.sharedTarget;
-        [target.banner removeFromSuperview];
+        YTKACEFadeOutSponsorBanner(target.banner);
         UIView *banner = [UIView new];
         banner.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
         banner.layer.cornerRadius = 12.0;
@@ -264,6 +402,7 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
         content.spacing = 18.0;
         content.translatesAutoresizingMaskIntoConstraints = NO;
         [banner addSubview:content];
+        YTKACEApplyGlassBackground(banner, YES);
         [presenter.view addSubview:banner];
         UILayoutGuide *safe = presenter.view.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
@@ -280,11 +419,13 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
         target.endTime = end;
         target.category = category;
         target.banner = banner;
+        YTKACEAddSponsorBannerSwipe(banner);
+        YTKACEFadeInSponsorBanner(banner);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
             (int64_t)(YTKACESponsorSkipAlertDuration() * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
                 if (target.banner == banner) {
-                    [banner removeFromSuperview];
+                    YTKACEFadeOutSponsorBanner(banner);
                 }
             });
     });
@@ -292,6 +433,9 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
 
 static void YTKACEEvaluateSponsorTime(id controller, double time) {
     if (!YTKACESponsorBlockEnabled()) {
+        return;
+    }
+    if ([objc_getAssociatedObject(controller, YTKACESponsorWhitelistedAssociation) boolValue]) {
         return;
     }
 
@@ -307,6 +451,7 @@ static void YTKACEEvaluateSponsorTime(id controller, double time) {
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
+    const double minimum = YTKACESponsorMinimumSegmentLength();
     [segments enumerateObjectsUsingBlock:
         ^(NSDictionary<NSString *, id> *segment, NSUInteger index, BOOL *stop) {
             double start = [segment[@"start"] doubleValue];
@@ -315,6 +460,8 @@ static void YTKACEEvaluateSponsorTime(id controller, double time) {
                 ? segment[@"category"] : @"sponsor";
             NSInteger behavior = YTKACESponsorCategoryBehavior(category);
             if (behavior == 2 || behavior == 3) return;
+            // Segments shorter than the minimum just play.
+            if (end - start < minimum) return;
             NSNumber *token = @(index);
             if (time < start - 1.0) {
                 [skipped removeObject:token];
@@ -331,6 +478,55 @@ static void YTKACEEvaluateSponsorTime(id controller, double time) {
         }];
 }
 
+static __weak id YTKACELastPlayerController;
+
+id YTKACESponsorActiveController(void) {
+    return YTKACELastPlayerController;
+}
+
+NSString *YTKACESponsorActiveVideoID(void) {
+    return objc_getAssociatedObject(YTKACELastPlayerController, YTKACESponsorVideoAssociation);
+}
+
+NSArray *YTKACESponsorActiveSegments(void) {
+    id segments = objc_getAssociatedObject(YTKACELastPlayerController, YTKACESponsorSegmentsAssociation);
+    return [segments isKindOfClass:NSArray.class] ? segments : @[];
+}
+
+double YTKACESponsorActiveTime(void) {
+    return YTKACEDoubleMessage(YTKACELastPlayerController, @[@"currentVideoMediaTime"]);
+}
+
+double YTKACESponsorActiveDuration(void) {
+    return YTKACEDoubleMessage(YTKACELastPlayerController, @[@"currentVideoTotalMediaTime",
+                                                            @"currentVideoDuration", @"totalMediaTime"]);
+}
+
+void YTKACESponsorSeekActive(double time) {
+    YTKACESeekToTime(YTKACELastPlayerController, time);
+}
+
+NSString *YTKACESponsorActiveHandle(void) {
+    return objc_getAssociatedObject(YTKACELastPlayerController, YTKACESponsorHandleAssociation);
+}
+
+void YTKACESponsorSetActiveHandle(NSString *handle) {
+    id controller = YTKACELastPlayerController;
+    if (controller == nil || handle.length == 0) return;
+    objc_setAssociatedObject(controller, YTKACESponsorHandleAssociation, handle, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSArray *whitelist = [NSUserDefaults.standardUserDefaults arrayForKey:YTKACESponsorWhitelistKey];
+    objc_setAssociatedObject(controller, YTKACESponsorWhitelistedAssociation,
+                             @([whitelist containsObject:handle.lowercaseString]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void YTKACEPauseYouTubePlayer(void) {
+    id controller = YTKACELastPlayerController;
+    SEL pause = NSSelectorFromString(@"pause");
+    if ([controller respondsToSelector:pause]) {
+        ((void (*)(id, SEL))objc_msgSend)(controller, pause);
+    }
+}
+
 static void YTKACEDidActivateVideo(id receiver,
                                    SEL selector,
                                    id playbackController,
@@ -341,6 +537,10 @@ static void YTKACEDidActivateVideo(id receiver,
             receiver, selector, playbackController, video, playbackData
         );
     }
+
+    YTKACEOpenPausedVideoActivated(receiver);
+    YTKACEFullscreenVideoActivated(receiver);
+    YTKACELastPlayerController = receiver;
 
     if (!YTKACESponsorBlockEnabled()) {
         objc_setAssociatedObject(receiver,
@@ -371,6 +571,23 @@ static void YTKACEDidActivateVideo(id receiver,
                              [NSMutableSet set],
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     YTKACECurrentSponsorController = receiver;
+    objc_setAssociatedObject(receiver, YTKACESponsorWhitelistedAssociation, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(receiver, YTKACESponsorHandleAssociation, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSArray *whitelist = [NSUserDefaults.standardUserDefaults arrayForKey:YTKACESponsorWhitelistKey];
+    if (whitelist.count != 0) {
+        __weak id weakController = receiver;
+        YTKACELookupChannelHandle(videoID, ^(NSString *handle, __unused NSString *channel, __unused NSString *title) {
+            id strongController = weakController;
+            NSString *current = objc_getAssociatedObject(strongController, YTKACESponsorVideoAssociation);
+            if (strongController == nil || ![current isEqualToString:videoID] || handle.length == 0) return;
+            objc_setAssociatedObject(strongController, YTKACESponsorHandleAssociation, handle,
+                                     OBJC_ASSOCIATION_COPY_NONATOMIC);
+            BOOL listed = [whitelist containsObject:handle.lowercaseString];
+            objc_setAssociatedObject(strongController, YTKACESponsorWhitelistedAssociation, @(listed),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            YTKACEDebugLog(@"sponsor", @"whitelist check %@ listed=%d", handle, listed);
+        });
+    }
 
     __weak id weakReceiver = receiver;
     [YTKACESponsorClient.sharedClient segmentsForVideoID:videoID
@@ -403,11 +620,10 @@ static void YTKACESingleVideoTimeChanged(id receiver,
     }
     double current = YTKACEDoubleMessage(receiver, @[@"currentVideoMediaTime"]);
     double resolved = current > 0.0 ? current : time;
-    YTKACEEvaluateSponsorTime(receiver, resolved);
-    [NSNotificationCenter.defaultCenter
-        postNotificationName:@"YTKACEPlaybackTimeDidChange"
-        object:receiver
-        userInfo:@{@"time": @(resolved)}];
+    if (YTKACESponsorTimeUpdatesEnabled) {
+        YTKACEEvaluateSponsorTime(receiver, resolved);
+    }
+    YTKACEPublishPlaybackTime(receiver, resolved);
 }
 
 static void YTKACEMutatedVideoTimeChanged(id receiver,
@@ -421,11 +637,52 @@ static void YTKACEMutatedVideoTimeChanged(id receiver,
     }
     double current = YTKACEDoubleMessage(receiver, @[@"currentVideoMediaTime"]);
     double resolved = current > 0.0 ? current : time;
-    YTKACEEvaluateSponsorTime(receiver, resolved);
-    [NSNotificationCenter.defaultCenter
-        postNotificationName:@"YTKACEPlaybackTimeDidChange"
-        object:receiver
-        userInfo:@{@"time": @(resolved)}];
+    if (YTKACESponsorTimeUpdatesEnabled) {
+        YTKACEEvaluateSponsorTime(receiver, resolved);
+    }
+    YTKACEPublishPlaybackTime(receiver, resolved);
+}
+
+static BOOL YTKACETrackGeometry(UIView *target, CGFloat *thickness,
+                                CGFloat *offset) {
+    CGFloat width = CGRectGetWidth(target.bounds);
+    if (width <= 0.0) return NO;
+    CGFloat bestWidth = 0.0;
+    CGFloat bestHeight = 0.0;
+    CGFloat bestY = 0.0;
+    BOOL found = NO;
+    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:target];
+    NSUInteger visited = 0;
+    while (pending.count != 0 && visited < 60) {
+        UIView *node = pending.firstObject;
+        [pending removeObjectAtIndex:0];
+        visited++;
+        if (node != target && !node.hidden && node.alpha > 0.05) {
+            CGRect frame = [node convertRect:node.bounds toView:target];
+            CGFloat nodeWidth = CGRectGetWidth(frame);
+            CGFloat nodeHeight = CGRectGetHeight(frame);
+            if (nodeWidth >= width * 0.55 && nodeHeight > 0.5 && nodeHeight <= 16.0) {
+                BOOL better = !found;
+                if (!better && nodeWidth > bestWidth + 2.0) better = YES;
+                else if (!better && nodeWidth >= bestWidth - 2.0) {
+                    if (CGRectGetMinY(frame) > bestY + 0.5) better = YES;
+                    else if (fabs(CGRectGetMinY(frame) - bestY) <= 0.5 &&
+                             nodeHeight > bestHeight) better = YES;
+                }
+                if (better) {
+                    bestWidth = nodeWidth;
+                    bestHeight = nodeHeight;
+                    bestY = CGRectGetMinY(frame);
+                    found = YES;
+                }
+            }
+        }
+        [pending addObjectsFromArray:node.subviews];
+    }
+    if (!found) return NO;
+    *thickness = bestHeight;
+    *offset = bestY;
+    return YES;
 }
 
 static void YTKACERenderSponsorMarkers(UIView *receiver, UIView *target,
@@ -440,9 +697,11 @@ static void YTKACERenderSponsorMarkers(UIView *receiver, UIView *target,
                                  container,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    BOOL reattached = NO;
     if (container.superlayer != target.layer) {
         [container removeFromSuperlayer];
         [target.layer addSublayer:container];
+        reattached = YES;
     }
     container.frame = target.bounds;
     container.zPosition = 10000.0;
@@ -480,15 +739,28 @@ static void YTKACERenderSponsorMarkers(UIView *receiver, UIView *target,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
+    CGFloat trackThickness = 2.0;
+    CGFloat trackOffset = MAX(0.0, height - 2.0);
+    if (!fullHeight) {
+        CGFloat measured = 0.0;
+        CGFloat measuredOffset = 0.0;
+        if (YTKACETrackGeometry(target, &measured, &measuredOffset)) {
+            trackThickness = measured;
+            trackOffset = measuredOffset;
+        }
+    }
     CGRect previousBounds = [objc_getAssociatedObject(
         receiver, YTKACESponsorMarkerBoundsAssociation) CGRectValue];
     double previousDuration = [objc_getAssociatedObject(
         receiver, YTKACESponsorMarkerDurationAssociation) doubleValue];
-    if (!rebuild && CGRectEqualToRect(previousBounds, target.bounds) &&
+    CGRect signature = CGRectMake(CGRectGetWidth(target.bounds),
+                                  CGRectGetHeight(target.bounds),
+                                  trackThickness, trackOffset);
+    if (!rebuild && !reattached && CGRectEqualToRect(previousBounds, signature) &&
         fabs(previousDuration - duration) < 0.001) return;
     objc_setAssociatedObject(receiver,
                              YTKACESponsorMarkerBoundsAssociation,
-                             [NSValue valueWithCGRect:target.bounds],
+                             [NSValue valueWithCGRect:signature],
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(receiver,
                              YTKACESponsorMarkerDurationAssociation,
@@ -504,9 +776,9 @@ static void YTKACERenderSponsorMarkers(UIView *receiver, UIView *target,
         CALayer *marker = container.sublayers[index];
         marker.hidden = end <= start;
         if (marker.hidden) return;
-        CGFloat markerHeight = fullHeight ? MAX(height, 1.0) : 2.0;
+        CGFloat markerHeight = fullHeight ? MAX(height, 1.0) : trackThickness;
         marker.frame = CGRectMake((CGFloat)(start / duration) * width,
-                                  fullHeight ? 0.0 : MAX(0.0, height - 2.0),
+                                  fullHeight ? 0.0 : trackOffset,
                                   MAX(1.0, (CGFloat)((end - start) / duration) * width),
                                   markerHeight);
     }];
@@ -543,6 +815,16 @@ static void YTKACEMiniplayerBarLayout(UIView *receiver, SEL selector) {
 void YTKACEInstallSponsorBlockHooks(void) {
     if (YTKACESponsorBars == nil) {
         YTKACESponsorBars = [NSHashTable weakObjectsHashTable];
+    }
+    YTKACERefreshPlaybackTimePreferenceState();
+    if (YTKACEPlaybackPreferenceObserver == nil) {
+        YTKACEPlaybackPreferenceObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:YTKACEPreferencesDidChangeNotification
+            object:nil
+            queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *notification) {
+                YTKACERefreshPlaybackTimePreferenceState();
+            }];
     }
     YTKACEInstallInstanceHook(@"YTPlayerViewController",
                               @"playbackController:didActivateVideo:withPlaybackData:",

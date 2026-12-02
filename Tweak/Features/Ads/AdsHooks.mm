@@ -2,15 +2,14 @@
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <stdint.h>
+#import <string.h>
 
 static IMP OriginalShouldBlockUpgradeDialog;
 static IMP OriginalAdShieldSignals;
 static IMP OriginalAdShieldSignalsWithoutIDFA;
-static IMP OriginalDataSignals;
-static IMP OriginalDataSignalsWithoutIDFA;
 static IMP OriginalAdsDecorateContext;
 static IMP OriginalAccountAdsDecorateContext;
 static IMP OriginalPlayerAdsArray;
@@ -21,22 +20,211 @@ static IMP OriginalAdNextParams;
 static IMP OriginalAdParams;
 static IMP OriginalEnableSkippableAd;
 static IMP OriginalMDXSessionImplAdPlaying;
-static IMP OriginalMDXSessionAdPlaying;
 static IMP OriginalIsPlayingAd;
 static IMP OriginalIsPlayingAdSurvey;
 static IMP OriginalIsPlayingAdIntro;
 static IMP OriginalCreateAdsPlaybackCoordinator;
 static IMP OriginalReelContentModel;
-static IMP OriginalInfiniteReelContentModel;
 static IMP OriginalReelShouldDisplay;
-static IMP OriginalASDisplayDidMoveToWindow;
-static IMP OriginalDisplaySections;
-static IMP OriginalAddSections;
 static IMP OriginalCompanionAd;
 static IMP OriginalHasCompanionAdRenderer;
 static IMP OriginalHasAppPromoCompanionAdRenderer;
 static IMP OriginalHasShoppingCompanionAdRenderer;
-static IMP OriginalElementContentsArray;
+static const void *YTKACEAdObjectAssociation = &YTKACEAdObjectAssociation;
+static const void *YTKACESectionContentsAssociation =
+    &YTKACESectionContentsAssociation;
+static const void *YTKACESectionContentCountAssociation =
+    &YTKACESectionContentCountAssociation;
+static IMP OriginalURLSessionTaskResume;
+
+static const char * const YTKACEAdMarkers[] = {
+    "eml.ad",
+    "eml_ad",
+    "pagead/",
+    "yt-ads-web-view-id",
+    "compact_promoted",
+    "grid_promoted",
+    "promoted_sparkles",
+    "promoted_discovery",
+    "promoted_15_click",
+    "promoted_native_text",
+    ".promoted_video",
+    "_promoted_video",
+    "promoted_app_install",
+    "promoted_text_banner",
+    "shopping_ad_info_card",
+    ".display_ad",
+    "_display_ad",
+    ".infeed_ad",
+    "_infeed_ad",
+    ".ad_slot",
+    "_ad_slot",
+    ".ad_badge",
+    "_ad_badge",
+    ".native_ad_badge",
+    "_native_ad_badge",
+    ".simple_ad_badge",
+    "_simple_ad_badge",
+    "YTIReelNonVideoAdsCustomData",
+    "reelNonVideoAdsCustomData",
+    "YTIReelNonVideoAdsCustomData_reelNonVideoAdsCustomData",
+    "adsVideoWithContext",
+    "ads_video_with_context",
+    "shorts_ad",
+    "shortsAd",
+    "reel_ad",
+    "reelAd"
+};
+
+typedef struct {
+    int16_t next[128];
+    int16_t fail;
+    BOOL terminal;
+} YTKACEAdTrieNode;
+
+static YTKACEAdTrieNode YTKACEAdTrie[512];
+static int32_t YTKACEAdTrieCount;
+
+static void YTKACEAdTrieReset(int32_t node) {
+    for (NSUInteger byte = 0; byte < 128; byte++) {
+        YTKACEAdTrie[node].next[byte] = -1;
+    }
+    YTKACEAdTrie[node].fail = 0;
+    YTKACEAdTrie[node].terminal = NO;
+}
+
+static void YTKACEAdTrieInsert(const char *marker) {
+    int32_t state = 0;
+    for (const unsigned char *byte = (const unsigned char *)marker;
+         *byte != '\0'; byte++) {
+        if (*byte >= 128) return;
+        if (YTKACEAdTrie[state].next[*byte] < 0) {
+            const int32_t capacity =
+                (int32_t)(sizeof(YTKACEAdTrie) / sizeof(YTKACEAdTrie[0]));
+            // Out of room: skip the rest of this marker instead of writing
+            // past the table.
+            if (YTKACEAdTrieCount + 1 >= capacity) return;
+            int32_t node = ++YTKACEAdTrieCount;
+            YTKACEAdTrieReset(node);
+            YTKACEAdTrie[state].next[*byte] = (int16_t)node;
+        }
+        state = YTKACEAdTrie[state].next[*byte];
+    }
+    YTKACEAdTrie[state].terminal = YES;
+}
+
+static void YTKACEAdTrieBuild(void) {
+    YTKACEAdTrieCount = 0;
+    YTKACEAdTrieReset(0);
+    NSUInteger markerCount = sizeof(YTKACEAdMarkers) / sizeof(YTKACEAdMarkers[0]);
+    for (NSUInteger marker = 0; marker < markerCount; marker++) {
+        YTKACEAdTrieInsert(YTKACEAdMarkers[marker]);
+    }
+
+    int16_t queue[512];
+    int32_t head = 0;
+    int32_t tail = 0;
+    for (NSUInteger byte = 0; byte < 128; byte++) {
+        int16_t next = YTKACEAdTrie[0].next[byte];
+        if (next < 0) {
+            YTKACEAdTrie[0].next[byte] = 0;
+        } else {
+            queue[tail++] = next;
+        }
+    }
+    while (head < tail) {
+        int16_t state = queue[head++];
+        int16_t failure = YTKACEAdTrie[state].fail;
+        YTKACEAdTrie[state].terminal =
+            YTKACEAdTrie[state].terminal || YTKACEAdTrie[failure].terminal;
+        for (NSUInteger byte = 0; byte < 128; byte++) {
+            int16_t next = YTKACEAdTrie[state].next[byte];
+            if (next < 0) {
+                YTKACEAdTrie[state].next[byte] =
+                    YTKACEAdTrie[failure].next[byte];
+            } else {
+                YTKACEAdTrie[next].fail =
+                    YTKACEAdTrie[failure].next[byte];
+                queue[tail++] = next;
+            }
+        }
+    }
+}
+
+static BOOL YTKACEAdBytes(NSData *data) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger length = data.length;
+    int32_t state = 0;
+    for (NSUInteger index = 0; index < length; index++) {
+        uint8_t byte = bytes[index];
+        if (byte >= 128) {
+            state = 0;
+            continue;
+        }
+        state = YTKACEAdTrie[state].next[byte];
+        if (YTKACEAdTrie[state].terminal) return YES;
+    }
+    return NO;
+}
+
+static BOOL YTKACEAdsHostMatches(NSString *host, NSString *suffix) {
+    NSUInteger hostLength = host.length;
+    NSUInteger suffixLength = suffix.length;
+    if (hostLength < suffixLength) return NO;
+    if (![host hasSuffix:suffix]) return NO;
+    if (hostLength == suffixLength) return YES;
+    return [host characterAtIndex:hostLength - suffixLength - 1] == '.';
+}
+
+static BOOL YTKACEAdsHostIsBlocked(NSString *host) {
+    if (host.length == 0) return NO;
+    return YTKACEAdsHostMatches(host, @"doubleclick.net") ||
+        YTKACEAdsHostMatches(host, @"googleadservices.com") ||
+        YTKACEAdsHostMatches(host, @"googlesyndication.com");
+}
+
+static BOOL YTKACEAdsURLIsBlocked(NSURL *URL) {
+    NSString *host = URL.host.lowercaseString;
+    if (YTKACEAdsHostIsBlocked(host)) return YES;
+    if (YTKACEAdsHostMatches(host, @"youtube.com") ||
+        YTKACEAdsHostMatches(host, @"google.com")) {
+        NSString *path = URL.path.lowercaseString;
+        return [path hasPrefix:@"/pagead/"] ||
+            [path hasPrefix:@"/ads/"] ||
+            [path hasPrefix:@"/api/stats/ads"];
+    }
+    return NO;
+}
+
+// AVFoundation download tasks (YouTube's offline downloads) throw on
+// currentRequest, which crashed every launch while one was queued.
+static NSURLRequest *YTKACETaskRequest(NSURLSessionTask *task) {
+    static Class assetTask, aggregateTask;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        assetTask = NSClassFromString(@"AVAssetDownloadTask");
+        aggregateTask = NSClassFromString(@"AVAggregateAssetDownloadTask");
+    });
+    if ((assetTask != Nil && [task isKindOfClass:assetTask]) ||
+        (aggregateTask != Nil && [task isKindOfClass:aggregateTask])) return nil;
+    @try {
+        return task.currentRequest ?: task.originalRequest;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static void YTKACEURLSessionTaskResume(NSURLSessionTask *task, SEL selector) {
+    NSURLRequest *request = YTKACETaskRequest(task);
+    if (YTKACEShouldBlockPlaybackHeartbeat(request.URL) ||
+        (YTKACEFeatureEnabled(YTKACENoAdsKey) && YTKACEAdsURLIsBlocked(request.URL))) {
+        [task cancel];
+        return;
+    }
+    if (OriginalURLSessionTaskResume != NULL) {
+        ((void (*)(id, SEL))OriginalURLSessionTaskResume)(task, selector);
+    }
+}
 
 static id YTKACECallObjectGetter(IMP implementation, id receiver, SEL selector) {
     return implementation == NULL
@@ -69,14 +257,6 @@ static id YTKACEAdShieldSignalsWithoutIDFA(id receiver, SEL selector) {
     return YTKACEEmptyDictionary(OriginalAdShieldSignalsWithoutIDFA, receiver, selector);
 }
 
-static id YTKACEDataSignals(id receiver, SEL selector) {
-    return YTKACEEmptyDictionary(OriginalDataSignals, receiver, selector);
-}
-
-static id YTKACEDataSignalsWithoutIDFA(id receiver, SEL selector) {
-    return YTKACEEmptyDictionary(OriginalDataSignalsWithoutIDFA, receiver, selector);
-}
-
 static void YTKACEAdsDecorateContext(id receiver, SEL selector, id context) {
     if (!YTKACEFeatureEnabled(YTKACENoAdsKey) && OriginalAdsDecorateContext != NULL) {
         ((void (*)(id, SEL, id))OriginalAdsDecorateContext)(receiver, selector, context);
@@ -92,6 +272,46 @@ static void YTKACEAccountAdsDecorateContext(id receiver, SEL selector, id contex
             context
         );
     }
+}
+
+static IMP OriginalAccountAdsDecorateService;
+static IMP OriginalAdsDecorateService;
+
+static void YTKACECallAdsDecorateService(IMP original,
+                                         id receiver,
+                                         SEL selector,
+                                         id context,
+                                         long long type) {
+    if (!YTKACEFeatureEnabled(YTKACENoAdsKey) && original != NULL) {
+        ((void (*)(id, SEL, id, long long))original)(
+            receiver,
+            selector,
+            context,
+            type
+        );
+    }
+}
+
+static void YTKACEAccountAdsDecorateService(id receiver,
+                                            SEL selector,
+                                            id context,
+                                            long long type) {
+    YTKACECallAdsDecorateService(OriginalAccountAdsDecorateService,
+                                 receiver,
+                                 selector,
+                                 context,
+                                 type);
+}
+
+static void YTKACEAdsDecorateService(id receiver,
+                                     SEL selector,
+                                     id context,
+                                     long long type) {
+    YTKACECallAdsDecorateService(OriginalAdsDecorateService,
+                                 receiver,
+                                 selector,
+                                 context,
+                                 type);
 }
 
 static id YTKACEPlayerAdsArray(id receiver, SEL selector) {
@@ -149,18 +369,6 @@ static void YTKACEMDXSessionImplAdPlaying(id receiver,
     }
 }
 
-static void YTKACEMDXSessionAdPlaying(id receiver,
-                                      SEL selector,
-                                      uintptr_t value) {
-    if (!YTKACEFeatureEnabled(YTKACENoAdsKey) && OriginalMDXSessionAdPlaying != NULL) {
-        ((void (*)(id, SEL, uintptr_t))OriginalMDXSessionAdPlaying)(
-            receiver,
-            selector,
-            value
-        );
-    }
-}
-
 static BOOL YTKACENotPlayingAd(IMP original, id receiver, SEL selector) {
     return YTKACEFeatureEnabled(YTKACENoAdsKey)
         ? NO
@@ -188,46 +396,6 @@ static id YTKACENoAdsPlaybackCoordinator(id receiver, SEL selector) {
     return YTKACEFeatureEnabled(YTKACENoAdsKey) ? nil : coordinator;
 }
 
-static id YTKACEFilterReelModel(IMP original,
-                                id receiver,
-                                SEL selector,
-                                id entry) {
-    if (original == NULL) {
-        return nil;
-    }
-    id model = ((id (*)(id, SEL, id))original)(receiver, selector, entry);
-    if (!YTKACEFeatureEnabled(YTKACENoAdsKey) || model == nil) {
-        return model;
-    }
-    SEL videoTypeSelector = NSSelectorFromString(@"videoType");
-    if (![model respondsToSelector:videoTypeSelector]) {
-        return model;
-    }
-    NSInteger videoType = ((NSInteger (*)(id, SEL))objc_msgSend)(
-        model,
-        videoTypeSelector
-    );
-    return videoType == 3 ? nil : model;
-}
-
-static id YTKACEReelContentModel(id receiver, SEL selector, id entry) {
-    return YTKACEFilterReelModel(
-        OriginalReelContentModel,
-        receiver,
-        selector,
-        entry
-    );
-}
-
-static id YTKACEInfiniteReelContentModel(id receiver, SEL selector, id entry) {
-    return YTKACEFilterReelModel(
-        OriginalInfiniteReelContentModel,
-        receiver,
-        selector,
-        entry
-    );
-}
-
 static id YTKACEObjectValue(id object, NSString *selectorName) {
     if (object == nil) return nil;
     SEL selector = NSSelectorFromString(selectorName);
@@ -237,6 +405,20 @@ static id YTKACEObjectValue(id object, NSString *selectorName) {
     } @catch (__unused NSException *exception) {
         return nil;
     }
+}
+
+static BOOL YTKACEObjectHasAd(id object) {
+    if (object == nil) return NO;
+    NSNumber *cached = objc_getAssociatedObject(object, YTKACEAdObjectAssociation);
+    if (cached != nil) return cached.boolValue;
+    SEL dataSelector = @selector(data);
+    if (![object respondsToSelector:dataSelector]) return NO;
+    id value = ((id (*)(id, SEL))objc_msgSend)(object, dataSelector);
+    if (![value isKindOfClass:NSData.class]) return NO;
+    BOOL ad = YTKACEAdBytes(value);
+    objc_setAssociatedObject(object, YTKACEAdObjectAssociation, @(ad),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return ad;
 }
 
 static BOOL YTKACEObjectBool(id object, NSString *selectorName) {
@@ -309,164 +491,119 @@ static BOOL YTKACEReelShouldDisplay(id receiver, SEL selector) {
     return !YTKACEReelObjectLooksLikeAd(receiver, 0);
 }
 
-static BOOL YTKACEIsAdLayoutIdentifier(NSString *identifier) {
-    if (identifier.length == 0) return NO;
-    NSString *normalized = [[identifier lowercaseString]
-        stringByReplacingOccurrencesOfString:@"." withString:@"_"];
-    normalized = [normalized stringByReplacingOccurrencesOfString:@"-"
-                                                        withString:@"_"];
-    return [normalized isEqualToString:@"eml_expandable_metadata_vpp"] ||
-        [normalized hasPrefix:@"eml_ad_"];
+static BOOL YTKACEShortsAdBytes(NSData *data) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger length = data.length;
+    for (NSUInteger index = 0; index + 3 < length; index++) {
+        if (bytes[index] != 0x82 || bytes[index + 1] != 0x01) continue;
+        NSUInteger cursor = index + 2;
+        NSUInteger size = 0;
+        NSUInteger shift = 0;
+        while (cursor < length && shift < 28) {
+            uint8_t byte = bytes[cursor++];
+            size |= (NSUInteger)(byte & 0x7f) << shift;
+            if ((byte & 0x80) == 0) break;
+            shift += 7;
+        }
+        if (size < 2 || cursor + size > length) continue;
+        for (NSUInteger end = cursor + size; cursor + 1 < end; cursor++) {
+            if (bytes[cursor] == 0x08 && bytes[cursor + 1] == 0x01) {
+                return YES;
+            }
+        }
+    }
+    return NO;
 }
 
-static void YTKACEASDisplayDidMoveToWindow(id receiver, SEL selector) {
-    if (OriginalASDisplayDidMoveToWindow != NULL) {
-        ((void (*)(id, SEL))OriginalASDisplayDidMoveToWindow)(receiver, selector);
+static id YTKACEReelContentModel(id receiver, SEL selector, id entry) {
+    if (YTKACEFeatureEnabled(YTKACENoAdsKey)) {
+        NSData *data = ((id (*)(id, SEL))objc_msgSend)(entry, @selector(data));
+        if (YTKACEAdBytes(data) || YTKACEShortsAdBytes(data)) {
+            return nil;
+        }
     }
+    return ((id (*)(id, SEL, id))OriginalReelContentModel)(
+        receiver,
+        selector,
+        entry
+    );
+}
+
+NSArray *YTKACEFilterAdSections(NSArray *sections) {
     if (!YTKACEFeatureEnabled(YTKACENoAdsKey) ||
-        ![receiver respondsToSelector:@selector(window)] ||
-        ((id (*)(id, SEL))objc_msgSend)(receiver, @selector(window)) == nil) {
-        return;
-    }
-    NSString *identifier = YTKACEObjectValue(receiver, @"accessibilityIdentifier");
-    if (!YTKACEIsAdLayoutIdentifier(identifier)) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if ([receiver respondsToSelector:@selector(removeFromSuperview)]) {
-            ((void (*)(id, SEL))objc_msgSend)(receiver, @selector(removeFromSuperview));
-        }
-    });
-}
-
-static BOOL YTKACEObjectLooksLikeAd(id object) {
-    if (object == nil) {
-        return NO;
-    }
-    NSString *className = NSStringFromClass([object class]).lowercaseString;
-    if ([className containsString:@"adrenderer"] ||
-        [className containsString:@"promorenderer"] ||
-        [className containsString:@"infeedad"] ||
-        [className containsString:@"displayad"]) {
-        return YES;
-    }
-    for (NSString *selectorName in @[
-        @"isAdRenderer", @"isAd", @"hasAdLoggingData"
-    ]) {
-        SEL selector = NSSelectorFromString(selectorName);
-        if ([object respondsToSelector:selector] &&
-            ((BOOL (*)(id, SEL))objc_msgSend)(object, selector)) {
-            return YES;
-        }
-    }
-    if (YTKACEObjectValue(object, @"adLoggingData") != nil) return YES;
-    for (NSString *selectorName in @[
-        @"identifier", @"layoutIdentifier", @"elementIdentifier",
-        @"accessibilityIdentifier", @"templateIdentifier"
-    ]) {
-        id value = YTKACEObjectValue(object, selectorName);
-        if ([value isKindOfClass:NSString.class] &&
-            YTKACEIsAdLayoutIdentifier(value)) {
-            return YES;
-        }
-    }
-    NSString *description = [object description].lowercaseString ?: @"";
-    if ([description containsString:@"eml.ad_"] ||
-        [description containsString:@"eml_ad_"]) {
-        return YES;
-    }
-    SEL compatibilitySelector = NSSelectorFromString(@"compatibilityOptions");
-    if (![object respondsToSelector:compatibilitySelector]) {
-        return NO;
-    }
-    id options = ((id (*)(id, SEL))objc_msgSend)(object, compatibilitySelector);
-    SEL loggingSelector = NSSelectorFromString(@"hasAdLoggingData");
-    return [options respondsToSelector:loggingSelector] &&
-        ((BOOL (*)(id, SEL))objc_msgSend)(options, loggingSelector);
-}
-
-static id YTKACEElementRenderer(id object) {
-    SEL selector = NSSelectorFromString(@"elementRenderer");
-    return [object respondsToSelector:selector]
-        ? ((id (*)(id, SEL))objc_msgSend)(object, selector)
-        : nil;
-}
-
-static NSArray *YTKACEElementContentsArray(id receiver, SEL selector) {
-    NSArray *contents = OriginalElementContentsArray == NULL ? nil :
-        ((id (*)(id, SEL))OriginalElementContentsArray)(receiver, selector);
-    if (!YTKACEFeatureEnabled(YTKACENoAdsKey) ||
-        ![contents isKindOfClass:NSArray.class] || contents.count == 0) {
-        return contents;
-    }
-    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:contents.count];
-    for (id content in contents) {
-        id renderer = YTKACEElementRenderer(content);
-        if (!YTKACEObjectLooksLikeAd(content) &&
-            !YTKACEObjectLooksLikeAd(renderer)) {
-            [filtered addObject:content];
-        }
-    }
-    return filtered.count == contents.count ? contents : filtered;
-}
-
-static NSArray *YTKACEFilteredSections(NSArray *sections) {
-    if (!YTKACEFeatureEnabled(YTKACENoAdsKey) || sections.count == 0) {
+        ![sections isKindOfClass:NSArray.class] || sections.count == 0) {
         return sections;
     }
-    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:sections.count];
-    for (id section in sections) {
-        if (YTKACEObjectLooksLikeAd(section) ||
-            YTKACEObjectLooksLikeAd(YTKACEElementRenderer(section))) {
+    NSMutableIndexSet *drop = [NSMutableIndexSet indexSet];
+    for (NSUInteger index = 0; index < sections.count; index++) {
+        id section = sections[index];
+        SEL contentsSelector = @selector(contentsArray);
+        NSArray *contents = [section respondsToSelector:contentsSelector]
+            ? ((id (*)(id, SEL))objc_msgSend)(section, contentsSelector)
+            : nil;
+        if (![contents isKindOfClass:NSArray.class]) contents = nil;
+        if (contents.count == 0) {
+            if (YTKACEObjectHasAd(section)) {
+                [drop addIndex:index];
+            }
             continue;
         }
-        @try {
-            id contents = [section valueForKey:@"contentsArray"];
-            if ([contents isKindOfClass:NSArray.class]) {
-                NSMutableArray *kept = [NSMutableArray array];
-                for (id content in contents) {
-                    id renderer = YTKACEElementRenderer(content);
-                    if (!YTKACEObjectLooksLikeAd(content) &&
-                        !YTKACEObjectLooksLikeAd(renderer)) {
-                        [kept addObject:content];
-                    }
-                }
-                if (kept.count == 0 && [contents count] != 0) {
-                    continue;
-                }
-                if (kept.count != [contents count]) {
-                    [section setValue:kept forKey:@"contentsArray"];
-                }
-            }
-        } @catch (__unused NSException *exception) {
+        NSArray *processedContents = objc_getAssociatedObject(
+            section, YTKACESectionContentsAssociation);
+        NSNumber *processedCount = objc_getAssociatedObject(
+            section, YTKACESectionContentCountAssociation);
+        NSUInteger contentCount = contents.count;
+        NSUInteger startIndex = 0;
+        if (processedContents == contents && processedCount != nil) {
+            NSUInteger previousCount = processedCount.unsignedIntegerValue;
+            if (previousCount == contentCount) continue;
+            if (previousCount < contentCount) startIndex = previousCount;
         }
-        [filtered addObject:section];
+        NSMutableIndexSet *contentDrop = nil;
+        for (NSUInteger contentIndex = startIndex;
+             contentIndex < contentCount; contentIndex++) {
+            if (YTKACEObjectHasAd(contents[contentIndex])) {
+                if (contentDrop == nil) {
+                    contentDrop = [NSMutableIndexSet indexSet];
+                }
+                [contentDrop addIndex:contentIndex];
+            }
+        }
+        if (contentDrop.count != 0) {
+            if (![contents isKindOfClass:NSMutableArray.class]) {
+                if (contentDrop.count == contentCount) {
+                    [drop addIndex:index];
+                }
+                objc_setAssociatedObject(section,
+                                         YTKACESectionContentsAssociation,
+                                         contents,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(section,
+                                         YTKACESectionContentCountAssociation,
+                                         @(contentCount),
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                continue;
+            }
+            [(NSMutableArray *)contents removeObjectsAtIndexes:contentDrop];
+        }
+        objc_setAssociatedObject(section,
+                                 YTKACESectionContentsAssociation,
+                                 contents,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(section,
+                                 YTKACESectionContentCountAssociation,
+                                 @(contents.count),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (contents.count == 0) {
+            [drop addIndex:index];
+        }
     }
+    if (drop.count == 0) {
+        return sections;
+    }
+    NSMutableArray *filtered = [sections mutableCopy];
+    [filtered removeObjectsAtIndexes:drop];
     return filtered;
-}
-
-static void YTKACEDisplaySections(id receiver, SEL selector, id renderer) {
-    if (YTKACEFeatureEnabled(YTKACENoAdsKey)) {
-        @try {
-            id sections = [renderer valueForKey:@"_sectionRenderers"];
-            if ([sections isKindOfClass:NSArray.class]) {
-                [renderer setValue:YTKACEFilteredSections(sections)
-                            forKey:@"_sectionRenderers"];
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-    if (OriginalDisplaySections != NULL) {
-        ((void (*)(id, SEL, id))OriginalDisplaySections)(receiver, selector, renderer);
-    }
-}
-
-static void YTKACEAddSections(id receiver, SEL selector, NSArray *sections) {
-    if (OriginalAddSections != NULL) {
-        ((void (*)(id, SEL, id))OriginalAddSections)(
-            receiver,
-            selector,
-            YTKACEFilteredSections(sections)
-        );
-    }
 }
 
 static id YTKACENoCompanionAd(id receiver, SEL selector) {
@@ -505,35 +642,35 @@ static BOOL YTKACEHasShoppingCompanionAdRenderer(id receiver, SEL selector) {
     );
 }
 
-static void YTKACEInstallObjectHookOrMethod(NSString *className,
-                                            NSString *selectorName,
-                                            IMP replacement,
-                                            IMP *originalStorage) {
-    if (!YTKACEInstallInstanceHook(
-            className,
-            selectorName,
-            replacement,
-            originalStorage
-        )) {
-        YTKACEAddInstanceMethod(className, selectorName, replacement, "@@:");
-    }
-}
+static void YTKACEInstallAdsDecorateServiceHook(NSString *className,
+                                                IMP replacement,
+                                                IMP *originalStorage) {
+    Class cls = NSClassFromString(className);
+    if (cls == Nil) return;
 
-static void YTKACEInstallBooleanHookOrMethod(NSString *className,
-                                             NSString *selectorName,
-                                             IMP replacement,
-                                             IMP *originalStorage) {
-    if (!YTKACEInstallInstanceHook(
-            className,
-            selectorName,
-            replacement,
-            originalStorage
-        )) {
-        YTKACEAddInstanceMethod(className, selectorName, replacement, "B@:");
+    Method method = class_getInstanceMethod(
+        cls,
+        NSSelectorFromString(@"decorateContext:serviceType:")
+    );
+    if (method == NULL) return;
+
+    const char *types = method_getTypeEncoding(method);
+    if (types == NULL || strcmp(types, "v32@0:8@16q24") != 0) {
+        return;
     }
+
+    YTKACEInstallInstanceHook(className,
+                              @"decorateContext:serviceType:",
+                              replacement,
+                              originalStorage);
 }
 
 void YTKACEInstallAdsHooks(void) {
+    YTKACEAdTrieBuild();
+    YTKACEInstallInstanceHook(@"NSURLSessionTask",
+                              @"resume",
+                              (IMP)YTKACEURLSessionTaskResume,
+                              &OriginalURLSessionTaskResume);
     YTKACEInstallInstanceHook(@"YTGlobalConfig",
                               @"shouldBlockUpgradeDialog",
                               (IMP)YTKACEShouldBlockUpgradeDialog,
@@ -546,35 +683,42 @@ void YTKACEInstallAdsHooks(void) {
                            @"spamSignalsDictionaryWithoutIDFA",
                            (IMP)YTKACEAdShieldSignalsWithoutIDFA,
                            &OriginalAdShieldSignalsWithoutIDFA);
-    YTKACEInstallClassHook(@"YTDataUtils",
-                           @"spamSignalsDictionary",
-                           (IMP)YTKACEDataSignals,
-                           &OriginalDataSignals);
-    YTKACEInstallClassHook(@"YTDataUtils",
-                           @"spamSignalsDictionaryWithoutIDFA",
-                           (IMP)YTKACEDataSignalsWithoutIDFA,
-                           &OriginalDataSignalsWithoutIDFA);
     YTKACEInstallInstanceHook(@"YTAdsInnerTubeContextDecorator",
                               @"decorateContext:",
                               (IMP)YTKACEAdsDecorateContext,
                               &OriginalAdsDecorateContext);
-    YTKACEInstallInstanceHook(@"YTAccountScopedAdsInnerTubeContextDecorator",
+    // Renamed to ...Impl in YouTube 21.46.
+    NSString *accountDecorator =
+        NSClassFromString(@"YTAccountScopedAdsInnerTubeContextDecoratorImpl") != Nil
+            ? @"YTAccountScopedAdsInnerTubeContextDecoratorImpl"
+            : @"YTAccountScopedAdsInnerTubeContextDecorator";
+    YTKACEInstallInstanceHook(accountDecorator,
                               @"decorateContext:",
                               (IMP)YTKACEAccountAdsDecorateContext,
                               &OriginalAccountAdsDecorateContext);
+    YTKACEInstallAdsDecorateServiceHook(
+        accountDecorator,
+        (IMP)YTKACEAccountAdsDecorateService,
+        &OriginalAccountAdsDecorateService
+    );
+    YTKACEInstallAdsDecorateServiceHook(
+        @"YTAdsInnerTubeContextDecoratorImpl",
+        (IMP)YTKACEAdsDecorateService,
+        &OriginalAdsDecorateService
+    );
 
-    YTKACEInstallObjectHookOrMethod(@"YTIPlayerResponse",
-                                    @"playerAdsArray",
-                                    (IMP)YTKACEPlayerAdsArray,
-                                    &OriginalPlayerAdsArray);
-    YTKACEInstallObjectHookOrMethod(@"YTIPlayerResponse",
-                                    @"adSlotsArray",
-                                    (IMP)YTKACEAdSlotsArray,
-                                    &OriginalAdSlotsArray);
-    YTKACEInstallObjectHookOrMethod(@"YTIPlayerResponse",
-                                    @"adPlacementsArray",
-                                    (IMP)YTKACEAdPlacementsArray,
-                                    &OriginalAdPlacementsArray);
+    YTKACEInstallInstanceHook(@"YTIPlayerResponse",
+                              @"playerAdsArray",
+                              (IMP)YTKACEPlayerAdsArray,
+                              &OriginalPlayerAdsArray);
+    YTKACEInstallInstanceHook(@"YTIPlayerResponse",
+                              @"adSlotsArray",
+                              (IMP)YTKACEAdSlotsArray,
+                              &OriginalAdSlotsArray);
+    YTKACEInstallInstanceHook(@"YTIPlayerResponse",
+                              @"adPlacementsArray",
+                              (IMP)YTKACEAdPlacementsArray,
+                              &OriginalAdPlacementsArray);
     YTKACEInstallInstanceHook(@"YTIPlayerResponse",
                               @"adBreakParams",
                               (IMP)YTKACEAdBreakParams,
@@ -587,19 +731,14 @@ void YTKACEInstallAdsHooks(void) {
                               @"adParams",
                               (IMP)YTKACEAdParams,
                               &OriginalAdParams);
-    YTKACEInstallBooleanHookOrMethod(@"YTIClientMdxGlobalConfig",
-                                     @"enableSkippableAd",
-                                     (IMP)YTKACEEnableSkippableAd,
-                                     &OriginalEnableSkippableAd);
-
+    YTKACEInstallInstanceHook(@"YTIClientMdxGlobalConfig",
+                              @"enableSkippableAd",
+                              (IMP)YTKACEEnableSkippableAd,
+                              &OriginalEnableSkippableAd);
     YTKACEInstallInstanceHook(@"MDXSessionImpl",
                               @"adPlaying:",
                               (IMP)YTKACEMDXSessionImplAdPlaying,
                               &OriginalMDXSessionImplAdPlaying);
-    YTKACEInstallInstanceHook(@"MDXSession",
-                              @"adPlaying:",
-                              (IMP)YTKACEMDXSessionAdPlaying,
-                              &OriginalMDXSessionAdPlaying);
     YTKACEInstallInstanceHook(@"YTLocalPlaybackController",
                               @"isPlayingAd",
                               (IMP)YTKACEIsPlayingAd,
@@ -616,32 +755,14 @@ void YTKACEInstallAdsHooks(void) {
                               @"createAdsPlaybackCoordinator",
                               (IMP)YTKACENoAdsPlaybackCoordinator,
                               &OriginalCreateAdsPlaybackCoordinator);
-
     YTKACEInstallInstanceHook(@"YTReelDataSource",
                               @"makeContentModelForEntry:",
                               (IMP)YTKACEReelContentModel,
                               &OriginalReelContentModel);
-    YTKACEInstallInstanceHook(@"YTReelInfinitePlaybackDataSource",
-                              @"makeContentModelForEntry:",
-                              (IMP)YTKACEInfiniteReelContentModel,
-                              &OriginalInfiniteReelContentModel);
     YTKACEInstallInstanceHook(@"YTReelContentModel",
                               @"shouldDisplay",
                               (IMP)YTKACEReelShouldDisplay,
                               &OriginalReelShouldDisplay);
-    YTKACEInstallInstanceHook(@"_ASDisplayView",
-                              @"didMoveToWindow",
-                              (IMP)YTKACEASDisplayDidMoveToWindow,
-                              &OriginalASDisplayDidMoveToWindow);
-    YTKACEInstallInstanceHook(@"YTInnerTubeCollectionViewController",
-                              @"displaySectionsWithReloadingSectionControllerByRenderer:",
-                              (IMP)YTKACEDisplaySections,
-                              &OriginalDisplaySections);
-    YTKACEInstallInstanceHook(@"YTInnerTubeCollectionViewController",
-                              @"addSectionsFromArray:",
-                              (IMP)YTKACEAddSections,
-                              &OriginalAddSections);
-
     YTKACEInstallInstanceHook(@"YTIElementRenderer",
                               @"companionAd",
                               (IMP)YTKACENoCompanionAd,
@@ -658,8 +779,4 @@ void YTKACEInstallAdsHooks(void) {
                               @"hasShoppingCompanionAdRenderer",
                               (IMP)YTKACEHasShoppingCompanionAdRenderer,
                               &OriginalHasShoppingCompanionAdRenderer);
-    YTKACEInstallInstanceHook(@"YTIElementRenderer",
-                              @"contentsArray",
-                              (IMP)YTKACEElementContentsArray,
-                              &OriginalElementContentsArray);
 }

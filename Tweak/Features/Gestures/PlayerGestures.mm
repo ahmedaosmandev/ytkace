@@ -1,6 +1,8 @@
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
+#import "../../UI/Notice.h"
+#import "../Downloads/DownloadLog.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
@@ -8,19 +10,49 @@
 #import <objc/runtime.h>
 
 static IMP OriginalOverlayDidMoveToWindow;
-static const void *YTKACEVolumePanAssociation = &YTKACEVolumePanAssociation;
-static const void *YTKACEBrightnessPanAssociation = &YTKACEBrightnessPanAssociation;
+static IMP OriginalMoreVideosDisabled;
+static IMP OriginalSetRelatedVideosView;
+static const void *YTKACEEdgePanAssociation = &YTKACEEdgePanAssociation;
+static const void *YTKACEGestureSurfaceAssociation =
+    &YTKACEGestureSurfaceAssociation;
 static const void *YTKACELongPressAssociation = &YTKACELongPressAssociation;
-static const void *YTKACEGestureStartYAssociation = &YTKACEGestureStartYAssociation;
 static const void *YTKACEGestureInitialAssociation = &YTKACEGestureInitialAssociation;
+static const void *YTKACETouchDownAssociation = &YTKACETouchDownAssociation;
+static const void *YTKACEGestureSecondaryInitialAssociation =
+    &YTKACEGestureSecondaryInitialAssociation;
+static const void *YTKACEGestureActionAssociation = &YTKACEGestureActionAssociation;
 static const void *YTKACEIndicatorAssociation = &YTKACEIndicatorAssociation;
 static const void *YTKACEIndicatorIconAssociation = &YTKACEIndicatorIconAssociation;
+static const void *YTKACEIndicatorTrackAssociation = &YTKACEIndicatorTrackAssociation;
 static const void *YTKACEIndicatorFillAssociation = &YTKACEIndicatorFillAssociation;
 static const void *YTKACEIndicatorLabelAssociation = &YTKACEIndicatorLabelAssociation;
 static const void *YTKACEVolumeViewAssociation = &YTKACEVolumeViewAssociation;
+extern BOOL YTKACEHoldSpeedActive(void);
 static const void *YTKACESeekIndicatorAssociation = &YTKACESeekIndicatorAssociation;
 static const void *YTKACESeekIconAssociation = &YTKACESeekIconAssociation;
 static const void *YTKACESeekLabelAssociation = &YTKACESeekLabelAssociation;
+
+// The screen the player is on. On the iPhone Duo UIScreen.mainScreen is the
+// outer screen even while the app runs unfolded on the inner one, so setting
+// its brightness changed the screen that's off.
+static UIScreen *YTKACEScreenForView(UIView *view) {
+    return view.window.windowScene.screen ?: UIScreen.mainScreen;
+}
+
+@interface YTKACEPriorityPanGestureRecognizer : UIPanGestureRecognizer
+@end
+
+@implementation YTKACEPriorityPanGestureRecognizer
+
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)preventedGestureRecognizer {
+    return YES;
+}
+
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)preventingGestureRecognizer {
+    return NO;
+}
+
+@end
 
 @interface YTKACEGestureCoordinator : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)sharedCoordinator;
@@ -29,9 +61,11 @@ static const void *YTKACESeekLabelAssociation = &YTKACESeekLabelAssociation;
 @property(nonatomic, weak) UIView *seekView;
 @property(nonatomic, assign) double seekTime;
 @property(nonatomic, assign) NSInteger seekDirection;
-- (void)handleVolume:(UIPanGestureRecognizer *)recognizer;
-- (void)handleBrightness:(UIPanGestureRecognizer *)recognizer;
+@property(nonatomic, weak) id scrubOverlay;
+@property(nonatomic, weak) id scrubController;
+- (void)handleEdgePan:(UIPanGestureRecognizer *)recognizer;
 - (void)handleHold:(UILongPressGestureRecognizer *)recognizer;
+- (void)handleTwoFingerTap:(UITapGestureRecognizer *)recognizer;
 @end
 
 @implementation YTKACEGestureCoordinator
@@ -63,6 +97,13 @@ static const void *YTKACESeekLabelAssociation = &YTKACESeekLabelAssociation;
         }
     }
     return nil;
+}
+
+static void YTKACEStyleGestureIndicator(UIView *indicator, CGFloat alpha, CGFloat radius, CGFloat glassRadius) {
+    indicator.layer.cornerRadius = glassRadius;
+    if (YTKACEApplyGlassBackground(indicator, YES)) return;
+    indicator.backgroundColor = [UIColor colorWithWhite:0.0 alpha:alpha];
+    indicator.layer.cornerRadius = radius;
 }
 
 - (UIView *)indicatorInView:(UIView *)view {
@@ -107,6 +148,8 @@ static const void *YTKACESeekLabelAssociation = &YTKACESeekLabelAssociation;
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, YTKACEIndicatorIconAssociation, icon,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, YTKACEIndicatorTrackAssociation, track,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, YTKACEIndicatorFillAssociation, fill,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, YTKACEIndicatorLabelAssociation, label,
@@ -142,18 +185,50 @@ static const void *YTKACESeekLabelAssociation = &YTKACESeekLabelAssociation;
     return indicator;
 }
 
-- (BOOL)isVolumePan:(UIGestureRecognizer *)recognizer {
+- (BOOL)isEdgePan:(UIGestureRecognizer *)recognizer {
     return recognizer == objc_getAssociatedObject(recognizer.view,
-                                                   YTKACEVolumePanAssociation);
+                                                   YTKACEEdgePanAssociation);
 }
 
-- (BOOL)isBrightnessPan:(UIGestureRecognizer *)recognizer {
-    return recognizer == objc_getAssociatedObject(recognizer.view,
-                                                   YTKACEBrightnessPanAssociation);
+- (UIViewController *)playerControllerForView:(UIView *)view {
+    UIResponder *responder = view;
+    while (responder != nil) {
+        if ([NSStringFromClass(responder.class)
+                isEqualToString:@"YTPlayerViewController"] &&
+            [responder isKindOfClass:UIViewController.class]) {
+            return (UIViewController *)responder;
+        }
+        responder = responder.nextResponder;
+    }
+    return nil;
 }
 
-- (BOOL)isCustomPan:(UIGestureRecognizer *)recognizer {
-    return [self isVolumePan:recognizer] || [self isBrightnessPan:recognizer];
+- (BOOL)isFullscreenPlayerSurface:(UIView *)view {
+    UIViewController *controller = [self playerControllerForView:view];
+    for (NSString *name in @[
+        @"isFullscreen",
+        @"isFullScreen",
+        @"isFullscreenPlayer",
+        @"isFullScreenPresented",
+        @"isFullScreenMode",
+        @"fullscreenMode",
+        @"fullScreenMode"
+    ]) {
+        SEL selector = NSSelectorFromString(name);
+        if (controller != nil && [controller respondsToSelector:selector] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(controller, selector)) {
+            return YES;
+        }
+    }
+
+    UIWindow *window = view.window;
+    if (window == nil || CGRectIsEmpty(view.bounds)) return NO;
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    CGRect bounds = window.bounds;
+    if (CGRectIsEmpty(bounds)) return NO;
+    CGFloat widthRatio = CGRectGetWidth(frame) / CGRectGetWidth(bounds);
+    CGFloat heightRatio = CGRectGetHeight(frame) / CGRectGetHeight(bounds);
+    return widthRatio >= 0.82 && heightRatio >= 0.82;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -162,38 +237,78 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
                                                        YTKACELongPressAssociation)) {
         return NO;
     }
-    if ([self isCustomPan:gestureRecognizer]) {
-        return NO;
+    UIGestureRecognizer *edgePan = nil;
+    if ([self isEdgePan:gestureRecognizer]) {
+        edgePan = gestureRecognizer;
+    } else if ([self isEdgePan:other]) {
+        edgePan = other;
     }
-    return !([self isCustomPan:other] &&
-             [gestureRecognizer isKindOfClass:UIPanGestureRecognizer.class]);
+    if (edgePan != nil) return NO;
+    return YES;
+}
+
+// The pan only starts after the finger has moved a bit; remember where it
+// touched down so swipe to seek measures the whole travel.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if ([gestureRecognizer isKindOfClass:UIPanGestureRecognizer.class]) {
+        objc_setAssociatedObject(gestureRecognizer, YTKACETouchDownAssociation,
+            [NSValue valueWithCGPoint:[touch locationInView:gestureRecognizer.view]],
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return YES;
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if ([self isCustomPan:gestureRecognizer]) {
-        if (!YTKACEMasterEnabled()) {
-            return NO;
-        }
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.LandscapeOnly")) {
+        const CGSize screen = gestureRecognizer.view.window.bounds.size;
+        if (screen.height > 0.0 && screen.width <= screen.height) return NO;
+    }
+    if ([self isEdgePan:gestureRecognizer]) {
+        if (!YTKACEMasterEnabled()) return NO;
         UIView *view = gestureRecognizer.view;
+        NSInteger surface = [objc_getAssociatedObject(
+            gestureRecognizer, YTKACEGestureSurfaceAssociation) integerValue];
         CGPoint location = [gestureRecognizer locationInView:view];
         CGPoint velocity = [(UIPanGestureRecognizer *)gestureRecognizer
             velocityInView:view];
-        if (fabs(velocity.y) <= fabs(velocity.x) * 1.5) {
-            return NO;
+        if (surface != 1) return NO;
+        CGRect activeBounds = view.bounds;
+        if (CGRectIsEmpty(activeBounds) || CGRectIsNull(activeBounds)) return NO;
+        if (fabs(velocity.y) <= fabs(velocity.x)) {
+            if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.SwipeToSeek")) return NO;
+            if (YTKACEHoldSpeedActive()) return NO;
+            if ([self videoIsZoomedInView:view]) return NO;
+            // keep the progress bar's own scrubbing and the miniplayer's drag
+            if (location.y > CGRectGetHeight(activeBounds) * 0.75) return NO;
+            UIWindow *window = view.window;
+            if (window == nil ||
+                CGRectGetWidth([view convertRect:activeBounds toView:window]) <
+                    CGRectGetWidth(window.bounds) * 0.5) return NO;
+            objc_setAssociatedObject(gestureRecognizer, YTKACEGestureActionAssociation,
+                                     @4, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return YES;
         }
-        NSString *key = [self isVolumePan:gestureRecognizer]
-            ? @"YTKACE.Preference.Gestures.VolumeSide" : @"YTKACE.Preference.Gestures.BrightnessSide";
-        id value = YTKACEPreferenceObject(key);
-        NSInteger side = value == nil
-            ? ([key isEqualToString:@"YTKACE.Preference.Gestures.VolumeSide"] ? 0 : 1)
-            : [value integerValue];
-        CGFloat edge = CGRectGetWidth(view.bounds) * 0.15;
-        BOOL nearRight = location.x > CGRectGetWidth(view.bounds) - edge;
-        BOOL nearLeft = location.x < edge;
-        BOOL inEdge = side == 3
-            ? (nearLeft || nearRight)
-            : (side == 0 ? nearRight : nearLeft);
-        return side != 2 && inEdge;
+        double storedArea = [YTKACEPreferenceObject(
+            @"YTKACE.Preference.Gestures.ActivationArea") doubleValue];
+        double areaPercent = storedArea > 0.0 ? storedArea : 20.0;
+        CGFloat edge = CGRectGetWidth(activeBounds) *
+            MIN(0.5, MAX(0.1, areaPercent / 100.0));
+        BOOL left = location.x >= CGRectGetMinX(activeBounds) &&
+            location.x <= CGRectGetMinX(activeBounds) + edge;
+        BOOL right = location.x <= CGRectGetMaxX(activeBounds) &&
+            location.x >= CGRectGetMaxX(activeBounds) - edge;
+        if (!left && !right) return NO;
+        // Holding for speed: swiping changes the speed, not brightness or volume.
+        if (YTKACEHoldSpeedActive()) return NO;
+        NSString *key = left
+            ? @"YTKACE.Preference.Gestures.LeftAction"
+            : @"YTKACE.Preference.Gestures.RightAction";
+        NSInteger action = [YTKACEPreferenceObject(key) integerValue];
+        objc_setAssociatedObject(gestureRecognizer,
+                                 YTKACEGestureActionAssociation,
+                                 @(action),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return action >= 1 && action <= 3;
     }
     if (![gestureRecognizer isKindOfClass:UILongPressGestureRecognizer.class]) {
         return YES;
@@ -204,13 +319,54 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     UIView *view = gestureRecognizer.view;
     CGPoint location = [gestureRecognizer locationInView:view];
     CGRect bounds = view.bounds;
-    return location.x > CGRectGetWidth(bounds) * 0.2 &&
-        location.x < CGRectGetWidth(bounds) * 0.8 &&
-        location.y > CGRectGetHeight(bounds) * 0.15 &&
+    // The whole width counts: the edges are where people hold to seek.
+    return location.y > CGRectGetHeight(bounds) * 0.15 &&
         location.y < CGRectGetHeight(bounds) * 0.85;
 }
 
+- (void)layoutIndicator:(UIView *)indicator inView:(UIView *)view {
+    NSInteger size = [YTKACEPreferenceObject(
+        @"YTKACE.Preference.Gestures.HUDSize") integerValue];
+    CGSize dimensions = CGSizeMake(200.0, 50.0);
+    if (size == 0) dimensions = CGSizeMake(164.0, 44.0);
+    if (size == 2) dimensions = CGSizeMake(236.0, 58.0);
+    indicator.bounds = (CGRect){CGPointZero, dimensions};
+
+    UIEdgeInsets safe = view.safeAreaInsets;
+    NSInteger position = [YTKACEPreferenceObject(
+        @"YTKACE.Preference.Gestures.HUDPosition") integerValue];
+    CGFloat centerY = safe.top + dimensions.height * 0.5 + 18.0;
+    if (position == 1) {
+        centerY = CGRectGetMidY(view.bounds);
+    } else if (position == 2) {
+        centerY = CGRectGetHeight(view.bounds) - safe.bottom -
+            dimensions.height * 0.5 - 24.0;
+    }
+    centerY = MIN(CGRectGetHeight(view.bounds) - dimensions.height * 0.5,
+                  MAX(dimensions.height * 0.5, centerY));
+    indicator.center = CGPointMake(CGRectGetMidX(view.bounds), centerY);
+    YTKACEStyleGestureIndicator(indicator, 0.65, 10.0, dimensions.height * 0.5);
+
+    UIImageView *icon = objc_getAssociatedObject(view, YTKACEIndicatorIconAssociation);
+    UIView *track = objc_getAssociatedObject(view, YTKACEIndicatorTrackAssociation);
+    UIView *fill = objc_getAssociatedObject(view, YTKACEIndicatorFillAssociation);
+    UILabel *label = objc_getAssociatedObject(view, YTKACEIndicatorLabelAssociation);
+    CGFloat scale = dimensions.height / 50.0;
+    icon.frame = CGRectMake(15.0 * scale, 12.0 * scale,
+                            26.0 * scale, 26.0 * scale);
+    CGFloat trackX = 50.0 * scale;
+    CGFloat trackWidth = dimensions.width - trackX - 20.0 * scale;
+    track.frame = CGRectMake(trackX, 18.0 * scale, trackWidth, 3.0);
+    CGRect fillFrame = fill.frame;
+    fillFrame.origin = CGPointMake(trackX, 18.0 * scale);
+    fillFrame.size.height = 3.0;
+    fill.frame = fillFrame;
+    label.frame = CGRectMake(trackX, 25.0 * scale, trackWidth, 20.0 * scale);
+    label.font = [UIFont systemFontOfSize:12.0 * scale weight:UIFontWeightMedium];
+}
+
 - (void)updateIndicatorInView:(UIView *)view value:(double)value volume:(BOOL)volume {
+    if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.HUDEnabled")) return;
     UIView *indicator = [self indicatorInView:view];
     UIImageView *icon = objc_getAssociatedObject(view, YTKACEIndicatorIconAssociation);
     UIView *fill = objc_getAssociatedObject(view, YTKACEIndicatorFillAssociation);
@@ -226,66 +382,306 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     }
     icon.image = [[UIImage systemImageNamed:symbol]
         imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    [self layoutIndicator:indicator inView:view];
     CGRect frame = fill.frame;
-    frame.size.width = 130.0 * value;
+    frame.size.width = (indicator.bounds.size.width - frame.origin.x -
+                        20.0 * (indicator.bounds.size.height / 50.0)) * value;
     fill.frame = frame;
     label.text = [NSString stringWithFormat:@"%d%%", (int)lround(value * 100.0)];
-    indicator.center = CGPointMake(CGRectGetMidX(view.bounds), 50.0);
     [view bringSubviewToFront:indicator];
 }
 
-- (void)handlePan:(UIPanGestureRecognizer *)recognizer volume:(BOOL)volume {
+- (void)showSeekIndicatorInView:(UIView *)view time:(double)time forward:(BOOL)forward {
+    UIView *indicator = [self seekIndicatorInView:view];
+    YTKACEStyleGestureIndicator(indicator, 0.75, 12.0, 28.0);
+    UIImageView *icon = objc_getAssociatedObject(view, YTKACESeekIconAssociation);
+    UILabel *label = objc_getAssociatedObject(view, YTKACESeekLabelAssociation);
+    icon.image = [[UIImage systemImageNamed:forward ? @"goforward" : @"gobackward"]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    NSInteger seconds = MAX(0, (NSInteger)llround(time));
+    label.text = seconds >= 3600
+        ? [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)(seconds / 3600),
+              (long)(seconds / 60 % 60), (long)(seconds % 60)]
+        : [NSString stringWithFormat:@"%ld:%02ld", (long)(seconds / 60), (long)(seconds % 60)];
+    indicator.center = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
+    [view bringSubviewToFront:indicator];
+    [UIView animateWithDuration:0.2 animations:^{ indicator.alpha = 1.0; }];
+}
+
+- (void)seekTarget:(id)target toTime:(double)time {
+    SEL detailed = NSSelectorFromString(@"didSeekToTime:toleranceBefore:toleranceAfter:");
+    SEL simple = NSSelectorFromString(@"seekToTime:");
+    if ([target respondsToSelector:detailed]) {
+        ((void (*)(id, SEL, double, double, double))objc_msgSend)(target, detailed, time, 0.0, 0.0);
+    } else if ([target respondsToSelector:simple]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(target, simple, time);
+    }
+}
+
+// Seconds a swipe across the whole video covers; 0 means the whole video.
+static double YTKACESwipeSeekRange(void) {
+    id stored = YTKACEPreferenceObject(@"YTKACE.Preference.Gestures.SwipeSeekRange");
+    return [stored respondsToSelector:@selector(doubleValue)] ? [stored doubleValue] : 90.0;
+}
+
+static UIView *YTKACEFindView(UIView *view, Class cls, NSUInteger depth) {
+    if (view == nil || depth > 12) return nil;
+    if ([view isKindOfClass:cls]) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = YTKACEFindView(child, cls, depth + 1);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+// The player bar (YTInlinePlayerBarContainerView) owns the fine scrubber.
+// The overlay controller shows the storyboard preview over the video while
+// the progress bar is dragged; tell it about the swipe the same way.
+static id YTKACEScrubController(UIView *view) {
+    Class overlayClass = NSClassFromString(@"YTMainAppVideoPlayerOverlayViewController");
+    for (UIResponder *responder = view; responder != nil; responder = responder.nextResponder) {
+        if (overlayClass != Nil && [responder isKindOfClass:overlayClass]) return responder;
+    }
+    return nil;
+}
+
+// Dragging the bar grows its dot (2) and shrinks it back (1) after.
+static void YTKACEScrubDotScale(id bar, long long scale) {
+    SEL selector = NSSelectorFromString(@"setScrubberDotDecorationScale:");
+    if (![bar respondsToSelector:selector]) return;
+    [UIView animateWithDuration:0.2 animations:^{
+        ((void (*)(id, SEL, long long))objc_msgSend)(bar, selector, scale);
+    }];
+}
+
+static id YTKACEScrubberOverlay(UIView *view) {
+    Class overlayClass = NSClassFromString(@"YTMainAppVideoPlayerOverlayViewController");
+    Class barClass = NSClassFromString(@"YTInlinePlayerBarContainerView");
+    if (barClass == Nil) return nil;
+    for (UIResponder *responder = view; responder != nil; responder = responder.nextResponder) {
+        if (overlayClass != Nil && [responder isKindOfClass:overlayClass]) {
+            return YTKACEFindView(((UIViewController *)responder).viewIfLoaded, barClass, 0);
+        }
+    }
+    return YTKACEFindView(view, barClass, 0);
+}
+
+// Drives the player bar the way dragging the progress bar does, so YouTube's
+// own time pill and preview follow the finger. Ending the scrub only hides
+// them; the seek is ours.
+static BOOL YTKACEScrubberCanSeek(id bar) {
+    return [bar respondsToSelector:NSSelectorFromString(@"didStartScrubbing")] &&
+        [bar respondsToSelector:NSSelectorFromString(@"didScrubToPoint:withTime:")] &&
+        [bar respondsToSelector:NSSelectorFromString(@"didEndScrubbing")] &&
+        [bar respondsToSelector:NSSelectorFromString(@"scrubXForScrubRange:")];
+}
+
+static void YTKACEScrubBarToTime(id bar, double time, double total) {
+    const double fraction = total > 0.0 ? MIN(1.0, MAX(0.0, time / total)) : 0.0;
+    const double x = ((double (*)(id, SEL, double))objc_msgSend)(bar, NSSelectorFromString(@"scrubXForScrubRange:"), fraction);
+    ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(bar, NSSelectorFromString(@"didScrubToPoint:withTime:"),
+                                                        (CGPoint){x, 0.0}, time);
+}
+
+// A zoomed video pans with a horizontal drag, so swipe to seek stays out.
+- (BOOL)videoIsZoomedInView:(UIView *)view {
+    SEL zoom = NSSelectorFromString(@"videoZoomFactor");
+    SEL minimum = NSSelectorFromString(@"minFreeZoomFactor");
+    for (UIResponder *responder = view; responder != nil; responder = responder.nextResponder) {
+        id zoomController = nil;
+        SEL free = NSSelectorFromString(@"videoFreeZoomOverlayController");
+        if ([responder respondsToSelector:free]) {
+            zoomController = ((id (*)(id, SEL))objc_msgSend)(responder, free);
+        }
+        for (id candidate in @[responder, zoomController ?: NSNull.null]) {
+            if (candidate == NSNull.null || ![candidate respondsToSelector:zoom]) continue;
+            double factor = ((double (*)(id, SEL))objc_msgSend)(candidate, zoom);
+            double floor = [candidate respondsToSelector:minimum]
+                ? ((double (*)(id, SEL))objc_msgSend)(candidate, minimum) : 1.0;
+            return factor > MAX(1.0, floor) + 0.01;
+        }
+    }
+    return NO;
+}
+
+// Swipe left or right across the video. The target is always the start time
+// plus the finger's travel, so moving back returns exactly where you started.
+- (void)handleSwipeSeek:(UIPanGestureRecognizer *)recognizer {
     UIView *view = recognizer.view;
     if (recognizer.state == UIGestureRecognizerStateBegan) {
-        CGPoint location = [recognizer locationInView:view];
+        self.seekTarget = [self seekResponderForView:view];
+        self.seekView = view;
+        id overlay = YTKACEScrubberOverlay(view);
+        self.scrubOverlay = YTKACEScrubberCanSeek(overlay) ? overlay : nil;
+        id controller = YTKACEScrubController(view);
+        self.scrubController = [controller respondsToSelector:NSSelectorFromString(@"didScrubPlayerBarToTime:")] ? controller : nil;
+        double start = round([self doubleFromResponder:self.seekTarget
+                                             selectors:@[@"currentVideoMediaTime", @"mediaTime"]]);
+        objc_setAssociatedObject(recognizer, YTKACEGestureInitialAssociation, @(start),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // The overlay first: starting its preview resets the bar, so the bar
+        // has to start after it to keep its dot and fill following the finger.
+        SEL startPreview = NSSelectorFromString(@"didStartPlayerBarScrubbingWithGestureOriginatingInPlayerBar:");
+        if ([self.scrubController respondsToSelector:startPreview]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(self.scrubController, startPreview, YES);
+        }
+        if (self.scrubOverlay != nil) {
+            ((void (*)(id, SEL))objc_msgSend)(self.scrubOverlay, NSSelectorFromString(@"didStartScrubbing"));
+            YTKACEScrubDotScale(self.scrubOverlay, 2);
+        }
+    }
+    id target = self.seekTarget;
+    if (target == nil) return;
+    const double start = [objc_getAssociatedObject(recognizer, YTKACEGestureInitialAssociation) doubleValue];
+    NSValue *down = objc_getAssociatedObject(recognizer, YTKACETouchDownAssociation);
+    const CGFloat translation = down != nil
+        ? [recognizer locationInView:view].x - down.CGPointValue.x
+        : [recognizer translationInView:view].x;
+    const double maximum = [self doubleFromResponder:target selectors:@[
+        @"maximumSeekableTime", @"currentVideoTotalMediaTime", @"currentVideoTotalTime"]];
+    double range = YTKACESwipeSeekRange() > 0.0 || maximum <= 0.0
+        ? MAX(10.0, YTKACESwipeSeekRange()) : maximum;
+    // Whole Video with a limit: long videos stop at the limit.
+    if (YTKACESwipeSeekRange() <= 0.0 && maximum > 0.0) {
+        id limit = YTKACEPreferenceObject(@"YTKACE.Preference.Gestures.SwipeSeekWholeLimit");
+        const double cap = [limit respondsToSelector:@selector(doubleValue)] ? [limit doubleValue] : 0.0;
+        if (cap > 0.0) range = MIN(range, cap);
+    }
+    double time = start + translation / MAX(200.0, CGRectGetWidth(view.bounds)) * range;
+    time = MAX([self doubleFromResponder:target selectors:@[@"minimumSeekableTime"]], time);
+    if (maximum > 0.0) time = MIN(maximum - 1.0, time);
+    time = MAX(0.0, time);
+    id overlay = self.scrubOverlay;
+    if (recognizer.state == UIGestureRecognizerStateBegan ||
+        recognizer.state == UIGestureRecognizerStateChanged) {
+        if (self.scrubController != nil) {
+            ((void (*)(id, SEL, double))objc_msgSend)(self.scrubController,
+                NSSelectorFromString(@"didScrubPlayerBarToTime:"), time);
+        }
+        if (overlay != nil) {
+            YTKACEScrubBarToTime(overlay, time, maximum);
+        } else {
+            [self showSeekIndicatorInView:view time:time forward:translation >= 0.0];
+        }
+        return;
+    }
+    const BOOL seeks = recognizer.state == UIGestureRecognizerStateEnded && fabs(time - start) >= 1.0;
+    if (overlay != nil) {
+        if (!seeks) YTKACEScrubBarToTime(overlay, start, maximum);
+        ((void (*)(id, SEL))objc_msgSend)(overlay, NSSelectorFromString(@"didEndScrubbing"));
+        YTKACEScrubDotScale(overlay, 1);
+    } else {
+        UIView *indicator = [self seekIndicatorInView:view];
+        [UIView animateWithDuration:0.3 delay:0.3
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ indicator.alpha = 0.0; } completion:nil];
+    }
+    SEL endPreview = NSSelectorFromString(@"didEndPlayerBarScrubbingWithGestureOriginatingInPlayerBar:withSeekCancelled:seekSource:");
+    if ([self.scrubController respondsToSelector:endPreview]) {
+        // Cancelled, so YouTube only hides the preview; the seek below is ours.
+        ((void (*)(id, SEL, BOOL, BOOL, int))objc_msgSend)(self.scrubController, endPreview, YES, YES, 0);
+    }
+    self.scrubController = nil;
+    if (seeks) [self seekTarget:target toTime:time];
+    YTKACEDebugLog(@"gestures", @"swipe seek %.0f -> %.0f scrubber=%d", start, time, overlay != nil);
+    self.seekTarget = nil;
+    self.seekView = nil;
+    self.scrubOverlay = nil;
+    objc_setAssociatedObject(recognizer, YTKACEGestureActionAssociation, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (void)handleEdgePan:(UIPanGestureRecognizer *)recognizer {
+    UIView *view = recognizer.view;
+    NSInteger action = [objc_getAssociatedObject(
+        recognizer, YTKACEGestureActionAssociation) integerValue];
+    if (action == 4) {
+        [self handleSwipeSeek:recognizer];
+        return;
+    }
+    BOOL volume = action == 2;
+    BOOL both = action == 3;
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
         double start = volume
             ? AVAudioSession.sharedInstance.outputVolume
-            : UIScreen.mainScreen.brightness;
-        objc_setAssociatedObject(recognizer,
-                                 YTKACEGestureStartYAssociation,
-                                 @(location.y),
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            : YTKACEScreenForView(view).brightness;
         objc_setAssociatedObject(recognizer,
                                  YTKACEGestureInitialAssociation,
                                  @(start),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [self updateIndicatorInView:view value:start volume:volume];
-        UIView *indicator = [self indicatorInView:view];
-        [UIView animateWithDuration:0.2 animations:^{ indicator.alpha = 1.0; }];
+        if (both) {
+            objc_setAssociatedObject(
+                recognizer, YTKACEGestureSecondaryInitialAssociation,
+                @(AVAudioSession.sharedInstance.outputVolume),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.HUDEnabled")) {
+            [self updateIndicatorInView:view value:start volume:volume];
+            UIView *indicator = [self indicatorInView:view];
+            [UIView animateWithDuration:0.15 animations:^{ indicator.alpha = 1.0; }];
+        }
     }
     if (recognizer.state == UIGestureRecognizerStateChanged) {
-        CGPoint location = [recognizer locationInView:view];
-        double startY = [objc_getAssociatedObject(recognizer,
-            YTKACEGestureStartYAssociation) doubleValue];
         double start = [objc_getAssociatedObject(recognizer,
             YTKACEGestureInitialAssociation) doubleValue];
-        double value = MIN(1.0, MAX(0.0, start + (startY - location.y) * 0.0015));
+        CGFloat height = MAX(180.0, CGRectGetHeight(view.bounds) * 0.72);
+        CGFloat translation = [recognizer translationInView:view].y;
+        double value = MIN(1.0, MAX(0.0, start - translation / height));
         if (volume) {
             UISlider *slider = [self volumeSliderInView:view];
             [slider setValue:(float)value animated:NO];
             [slider sendActionsForControlEvents:UIControlEventValueChanged];
         } else {
-            UIScreen.mainScreen.brightness = value;
+            YTKACEScreenForView(view).brightness = value;
+            if (both) {
+                double volumeStart = [objc_getAssociatedObject(
+                    recognizer, YTKACEGestureSecondaryInitialAssociation)
+                    doubleValue];
+                double volumeValue = MIN(1.0, MAX(
+                    0.0, volumeStart - translation / height));
+                UISlider *slider = [self volumeSliderInView:view];
+                [slider setValue:(float)volumeValue animated:NO];
+                [slider sendActionsForControlEvents:UIControlEventValueChanged];
+            }
         }
-        [self updateIndicatorInView:view value:value volume:volume];
+        if (YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.HUDEnabled")) {
+            [self updateIndicatorInView:view value:value volume:volume];
+        }
     }
     if (recognizer.state == UIGestureRecognizerStateEnded ||
         recognizer.state == UIGestureRecognizerStateCancelled) {
-        UIView *indicator = [self indicatorInView:view];
-        [UIView animateWithDuration:0.3
-                              delay:0.5
-                            options:UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{ indicator.alpha = 0.0; }
-                         completion:nil];
+        if (YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.HUDEnabled")) {
+            UIView *indicator = [self indicatorInView:view];
+            [UIView animateWithDuration:0.22
+                                  delay:0.45
+                                options:UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{ indicator.alpha = 0.0; }
+                             completion:nil];
+        }
+        objc_setAssociatedObject(recognizer, YTKACEGestureActionAssociation,
+                                 nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(
+            recognizer, YTKACEGestureSecondaryInitialAssociation,
+            nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (volume || both) [self removeVolumeViewFromView:view];
     }
 }
 
-- (void)handleVolume:(UIPanGestureRecognizer *)recognizer {
-    [self handlePan:recognizer volume:YES];
-}
-
-- (void)handleBrightness:(UIPanGestureRecognizer *)recognizer {
-    [self handlePan:recognizer volume:NO];
+// A volume view on screen hides the system volume HUD, so only keep ours
+// around while the gesture is changing the volume.
+- (void)removeVolumeViewFromView:(UIView *)view {
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *strong = weakView;
+        if (strong == nil) return;
+        for (UIGestureRecognizer *recognizer in strong.gestureRecognizers) {
+            if (recognizer.state == UIGestureRecognizerStateBegan ||
+                recognizer.state == UIGestureRecognizerStateChanged) return;
+        }
+        MPVolumeView *volumeView = objc_getAssociatedObject(strong, YTKACEVolumeViewAssociation);
+        [volumeView removeFromSuperview];
+        objc_setAssociatedObject(strong, YTKACEVolumeViewAssociation, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
 }
 
 - (double)seekStep {
@@ -358,6 +754,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     }
 
     UIView *indicator = [self seekIndicatorInView:self.seekView];
+    YTKACEStyleGestureIndicator(indicator, 0.75, 12.0, 28.0);
     UIImageView *icon = objc_getAssociatedObject(self.seekView, YTKACESeekIconAssociation);
     UILabel *label = objc_getAssociatedObject(self.seekView, YTKACESeekLabelAssociation);
     NSString *symbol = self.seekDirection < 0 ? @"gobackward" : @"goforward";
@@ -370,6 +767,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
                                    CGRectGetMidY(self.seekView.bounds));
     [self.seekView bringSubviewToFront:indicator];
     [UIView animateWithDuration:0.2 animations:^{ indicator.alpha = 1.0; }];
+}
+
+- (void)handleTwoFingerTap:(UITapGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateEnded ||
+        !YTKACEFeatureEnabled(@"YTKACE.Preference.Gestures.TwoFingerTap")) return;
+    SEL toggle = NSSelectorFromString(@"didTogglePlayPause");
+    for (UIResponder *responder = recognizer.view; responder != nil; responder = responder.nextResponder) {
+        if ([responder respondsToSelector:toggle]) {
+            ((void (*)(id, SEL))objc_msgSend)(responder, toggle);
+            return;
+        }
+    }
 }
 
 - (void)handleHold:(UILongPressGestureRecognizer *)recognizer {
@@ -416,62 +825,38 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 
 @end
 
-static void YTKACEOverlayDidMoveToWindow(UIView *receiver, SEL selector) {
-    if (OriginalOverlayDidMoveToWindow != NULL) {
-        ((void (*)(id, SEL))OriginalOverlayDidMoveToWindow)(receiver, selector);
-    }
-    if (objc_getAssociatedObject(receiver, YTKACEVolumePanAssociation) != nil) {
-        return;
-    }
+static void YTKACEAttachPlayerGestures(UIView *playerView,
+                                       NSInteger surface) {
+    if (![playerView isKindOfClass:UIView.class]) return;
+    UIGestureRecognizer *existing = objc_getAssociatedObject(
+        playerView, YTKACEEdgePanAssociation);
+    if (existing != nil) return;
 
-    UIPanGestureRecognizer *volume =
-        [[UIPanGestureRecognizer alloc] initWithTarget:YTKACEGestureCoordinator.sharedCoordinator
-                                                action:@selector(handleVolume:)];
-    volume.maximumNumberOfTouches = 1;
-    volume.cancelsTouchesInView = YES;
-    volume.delegate = YTKACEGestureCoordinator.sharedCoordinator;
-
-    UIPanGestureRecognizer *brightness =
-        [[UIPanGestureRecognizer alloc] initWithTarget:YTKACEGestureCoordinator.sharedCoordinator
-                                                action:@selector(handleBrightness:)];
-    brightness.maximumNumberOfTouches = 1;
-    brightness.cancelsTouchesInView = YES;
-    brightness.delegate = YTKACEGestureCoordinator.sharedCoordinator;
-
-    [receiver addGestureRecognizer:volume];
-    [receiver addGestureRecognizer:brightness];
-    objc_setAssociatedObject(receiver,
-                             YTKACEVolumePanAssociation,
-                             volume,
+    UIPanGestureRecognizer *edgePan =
+        [[YTKACEPriorityPanGestureRecognizer alloc]
+            initWithTarget:YTKACEGestureCoordinator.sharedCoordinator
+                    action:@selector(handleEdgePan:)];
+    edgePan.maximumNumberOfTouches = 1;
+    edgePan.cancelsTouchesInView = YES;
+    edgePan.delaysTouchesBegan = NO;
+    edgePan.delaysTouchesEnded = NO;
+    edgePan.delegate = YTKACEGestureCoordinator.sharedCoordinator;
+    objc_setAssociatedObject(edgePan,
+                             YTKACEGestureSurfaceAssociation,
+                             @(surface),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(receiver,
-                             YTKACEBrightnessPanAssociation,
-                             brightness,
+
+    [playerView addGestureRecognizer:edgePan];
+    objc_setAssociatedObject(playerView,
+                             YTKACEEdgePanAssociation,
+                             edgePan,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        NSArray<NSString *> *selectors = @[
-            @"fullscreenExitGestureRecognizer",
-            @"fullscreenEnterGestureRecognizer",
-            @"verticalPanGestureRecognizer"
-        ];
-        for (NSString *name in selectors) {
-            SEL selector = NSSelectorFromString(name);
-            if (![receiver respondsToSelector:selector]) continue;
-            UIGestureRecognizer *native =
-                ((id (*)(id, SEL))objc_msgSend)(receiver, selector);
-            if (![native isKindOfClass:UIGestureRecognizer.class]) continue;
-            [native requireGestureRecognizerToFail:volume];
-            [native requireGestureRecognizerToFail:brightness];
+    for (UIGestureRecognizer *native in [playerView.gestureRecognizers copy]) {
+        if (native != edgePan &&
+            [native isKindOfClass:UIPanGestureRecognizer.class]) {
+            [native requireGestureRecognizerToFail:edgePan];
         }
-        for (UIGestureRecognizer *native in [receiver.gestureRecognizers copy]) {
-            if (native != volume && native != brightness &&
-                [native isKindOfClass:UIPanGestureRecognizer.class]) {
-                [native requireGestureRecognizerToFail:volume];
-                [native requireGestureRecognizerToFail:brightness];
-            }
-        }
-    });
+    }
 
     UILongPressGestureRecognizer *hold =
         [[UILongPressGestureRecognizer alloc]
@@ -480,16 +865,59 @@ static void YTKACEOverlayDidMoveToWindow(UIView *receiver, SEL selector) {
     hold.minimumPressDuration = 0.5;
     hold.cancelsTouchesInView = YES;
     hold.delegate = YTKACEGestureCoordinator.sharedCoordinator;
-    [receiver addGestureRecognizer:hold];
-    objc_setAssociatedObject(receiver,
+    [playerView addGestureRecognizer:hold];
+    UITapGestureRecognizer *twoFinger =
+        [[UITapGestureRecognizer alloc]
+            initWithTarget:YTKACEGestureCoordinator.sharedCoordinator
+                    action:@selector(handleTwoFingerTap:)];
+    twoFinger.numberOfTouchesRequired = 2;
+    twoFinger.cancelsTouchesInView = YES;
+    [playerView addGestureRecognizer:twoFinger];
+    objc_setAssociatedObject(playerView,
                              YTKACELongPressAssociation,
                              hold,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void YTKACEOverlayDidMoveToWindow(UIView *receiver, SEL selector) {
+    if (OriginalOverlayDidMoveToWindow != NULL) {
+        ((void (*)(id, SEL))OriginalOverlayDidMoveToWindow)(receiver, selector);
+    }
+    YTKACEAttachPlayerGestures(receiver, 1);
+}
+
+static BOOL YTKACEHiddenMoreVideosDisabled(id receiver, SEL selector) {
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Overlay.MoreVideosHidden")) {
+        return NO;
+    }
+    return ((BOOL (*)(id, SEL))OriginalMoreVideosDisabled)(receiver, selector);
+}
+
+static void YTKACEHiddenSetRelatedVideosView(id receiver, SEL selector,
+                                             UIView *relatedVideosView) {
+    ((void (*)(id, SEL, UIView *))OriginalSetRelatedVideosView)(
+        receiver, selector, relatedVideosView);
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Overlay.MoreVideosHidden")) {
+        relatedVideosView.hidden = YES;
+    }
+}
+
 void YTKACEInstallPlayerGestureHooks(void) {
-    YTKACEInstallInstanceHook(@"YTMainAppVideoPlayerOverlayView",
-                              @"didMoveToWindow",
-                              (IMP)YTKACEOverlayDidMoveToWindow,
-                              &OriginalOverlayDidMoveToWindow);
+    YTKACEInstallInstanceHook(
+        @"YTMainAppVideoPlayerOverlayView",
+        @"didMoveToWindow",
+        (IMP)YTKACEOverlayDidMoveToWindow,
+        &OriginalOverlayDidMoveToWindow
+    );
+    YTKACEInstallInstanceHook(
+        @"YTFullscreenEngagementOverlayView",
+        @"setRelatedVideosView:",
+        (IMP)YTKACEHiddenSetRelatedVideosView,
+        &OriginalSetRelatedVideosView
+    );
+    YTKACEInstallInstanceHook(
+        @"YTMainAppVideoPlayerOverlayViewController",
+        @"shouldEnableRelatedVideos",
+        (IMP)YTKACEHiddenMoreVideosDisabled, &OriginalMoreVideosDisabled
+    );
 }
